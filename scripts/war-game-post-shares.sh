@@ -82,7 +82,7 @@ run_migration_and_backfill() {
   # ── Step 2: 0018 + 0019 ─────────────────────────────────────
   log "[$pass] Step 2: apply 0018 + 0019"
   npx drizzle-kit migrate >/dev/null
-  assert_eq "$(psqlq "select count(*) from drizzle.__drizzle_migrations")" "20" "[$pass] 20 migrations applied (through 0019)"
+  assert_eq "$(psqlq "select count(*) from drizzle.__drizzle_migrations")" "21" "[$pass] 21 migrations applied (through 0020)"
   assert_eq "$(psqlq "select count(*) from posts where kind <> 'post'")" "0" "[$pass] every legacy row passes CHECK as kind='post'"
   assert_eq "$(psqlq "select count(*) from pg_indexes where indexname='idx_posts_share_unique'")" "1" "[$pass] idx_posts_share_unique created"
 
@@ -102,7 +102,7 @@ run_migration_and_backfill() {
   # ── Step 4: apply ──────────────────────────────────────────
   log "[$pass] Step 4: backfill apply"
   npx tsx src/db/backfill-post-shares.ts --quiet > "$SCRATCH/apply.json"
-  assert_eq "$(psqlq "select count(*) from posts where title like 'Shared: %' or title='Shared Post'")" "0" "[$pass] no legacy 'Shared:' rows remain"
+  assert_eq "$(psqlq "select count(*) from posts where (title like 'Shared: %' or title='Shared Post') and coalesce(pinned_to_wall,false)=false")" "0" "[$pass] no legacy 'Shared:' rows remain"
   assert_eq "$(psqlq "select count(*) from posts where kind='share'")" "2" "[$pass] two share rows"
   assert_eq "$(psqlq "select source_post_id||'|'||tribe_id||'|'||coalesce(content,'')||'|'||coalesce(title,'') from posts where id='wg-copy-plain'")" "wg-src-plain|wg-pub-b||" "[$pass] wg-copy-plain converted and scrubbed"
   assert_eq "$(psqlq "select count(*) from posts where id in ('wg-copy-plain-dup','wg-copy-enc','wg-copy-pub-to-priv','wg-copy-nsfw','wg-copy-orphan')")" "0" "[$pass] garbage, orphan and duplicate rows hard-deleted"

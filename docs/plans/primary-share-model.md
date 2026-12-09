@@ -1,6 +1,8 @@
 # Primary Post + Shares (replace duplicate cross-posts)
 
-Status: APPROVED 2026-12-09 (Q1-Q8 decided; Q-A..Q-F resolved to their defaults). Implementation on branch feat/primary-share-model.
+Status: IMPLEMENTED 2026-12-09 on branch feat/primary-share-model (Q1-Q8 decided; Q-A..Q-F resolved to their defaults). Awaiting manual test by Dustin, then staging rehearsal.
+
+War-game passed on 2026-12-09 at commit 6ec4415 (plus the 0020 follow-up in the next commit; the gate was re-run green with 21 migrations). Playwright share specs green locally: cross-post-share, private-share, share-tombstone, encrypted-post-title, compose-box-stability, comment-keyboard-submit, comment-reactions-visibility.
 
 ## Context
 
@@ -171,7 +173,8 @@ can open it. Images load via the extended media auth.
 ### 2.4 Migration order
 - 0018: columns, `post_dek_grants`, `idx_posts_source`, CHECK. No unique index yet.
 - backfill script (section 4.5 gate) merges duplicates.
-- 0019: `idx_posts_share_unique` (fails loudly if the backfill left duplicates).
+- 0019: `idx_posts_share_unique`. Note: drizzle applies 0018 and 0019 in the same migrate batch, before the backfill runs. This is safe because no `kind='share'` rows exist until the backfill creates them, and the backfill merges duplicate (source, tribe) copies before converting the survivor, so the index is never violated.
+- 0020: `post_dek_grants.tribe_key_id` FK becomes ON DELETE CASCADE. A DEK wrapped under a deleted tribe key is unusable, and without the cascade any teardown that deletes `tribe_keys` (tests, tribe deletion) fails on the FK.
 
 ### 2.5 Backfill `src/db/backfill-post-shares.ts` (sentinel `.backfill-post-shares-done`,
 `--dry-run`, per-source transaction, summary of every class)

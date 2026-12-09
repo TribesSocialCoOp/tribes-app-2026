@@ -569,7 +569,7 @@ export const postDekGrants = pgTable('post_dek_grants', {
   id: text('id').primaryKey(),                    // `pdg-${postId}-${tribeId}`
   postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
   tribeId: text('tribe_id').notNull().references(() => tribes.id, { onDelete: 'cascade' }),
-  tribeKeyId: text('tribe_key_id').notNull().references(() => tribeKeys.id), // key version the DEK is wrapped under
+  tribeKeyId: text('tribe_key_id').notNull().references(() => tribeKeys.id, { onDelete: 'cascade' }), // key version the DEK is wrapped under; a DEK wrapped under a deleted key is unusable
   wrappedKey: text('wrapped_key').notNull(),      // Base64: AES-GCM(tribeKey, rawDEK)
   wrapIv: text('wrap_iv').notNull(),              // Base64: IV for the wrapping
   grantedBy: text('granted_by').notNull().references(() => users.id),

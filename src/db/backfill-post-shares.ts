@@ -227,7 +227,7 @@ async function main() {
   try {
     const s = await runBackfill(pool, DRY_RUN);
     console.log(JSON.stringify({ dryRun: DRY_RUN, ...s }, null, 2));
-    console.log(DRY_RUN ? '[backfill-post-shares] dry run complete (no writes)' : '[backfill-post-shares] complete');
+    log(DRY_RUN ? '[backfill-post-shares] dry run complete (no writes)' : '[backfill-post-shares] complete');
   } finally {
     await pool.end();
   }
