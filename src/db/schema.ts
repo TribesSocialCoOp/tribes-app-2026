@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { pgTable, text, integer, boolean, timestamp, doublePrecision, customType, jsonb, primaryKey, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, boolean, timestamp, doublePrecision, customType, jsonb, primaryKey, index, uniqueIndex, check, type AnyPgColumn } from 'drizzle-orm/pg-core';
 
 const bytea = customType<{ data: Buffer }>({ dataType() { return 'bytea'; } });
 
@@ -424,6 +424,24 @@ export const posts = pgTable('posts', {
   editedAt: timestamp('edited_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }),
   slugEditedBy: text('slug_edited_by').references(() => users.id),
+
+  // Primary post + shares model.
+  // kind='post'  : a source post (content lives on this row).
+  // kind='share' : a reference to a source post in another tribe. Content, media,
+  //                ciphertext, counts, comments and vibes all live on the SOURCE row;
+  //                a share only owns its id, target tribe, sharer identity, slug,
+  //                timestamp, optional caption and its own tombstone state.
+  // sourcePostId uses ON DELETE SET NULL (not CASCADE): a hard-deleted source leaves
+  // its shares behind as tombstones (is_removed=true), enforced by posts_share_shape.
+  // NOTE: `originalPostId` above is a different, older link (same-tribe reposts and
+  // encrypted-post wall clones) and is NOT used by shares.
+  kind: text('kind').notNull().default('post'), // 'post' | 'share'
+  sourcePostId: text('source_post_id').references((): AnyPgColumn => posts.id, { onDelete: 'set null' }),
+  shareCaption: text('share_caption'), // optional sharer note (plaintext; only for shares of public sources)
+  // NULL = plaintext | 'tribe_key' = legacy, ciphertext bound directly to the tribe group key
+  // | 'post_dek' = per-post DEK, wrapped per tribe in post_dek_grants (shareable across private tribes)
+  encryptionMode: text('encryption_mode'),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }), // author soft-delete of a source that has shares
 }, (table) => [
   index('idx_posts_ring_author').on(table.ring, table.authorId),
   index('idx_posts_tribe_ring').on(table.tribeId, table.ring),
@@ -432,6 +450,9 @@ export const posts = pgTable('posts', {
   index('idx_posts_slug').on(table.tribeId, table.slug),
   uniqueIndex('posts_tribe_slug_unique').on(table.tribeId, table.slug).where(sql`tribe_id IS NOT NULL`),
   uniqueIndex('posts_standalone_slug_unique').on(table.slug).where(sql`tribe_id IS NULL`),
+  index('idx_posts_source').on(table.sourcePostId).where(sql`kind = 'share'`),
+  // A share must point at a source unless it has already been tombstoned.
+  check('posts_share_shape', sql`(${table.kind} = 'post' AND ${table.sourcePostId} IS NULL) OR (${table.kind} = 'share' AND ${table.tribeId} IS NOT NULL AND (${table.sourcePostId} IS NOT NULL OR ${table.isRemoved} = true))`),
 ]);
 
 export const postSlugRedirects = pgTable('post_slug_redirects', {
@@ -530,6 +551,31 @@ export const tribeKeyGrants = pgTable('tribe_key_grants', {
   index('idx_tribe_key_grants_recipient').on(table.recipientId, table.tribeKeyId),
   index('idx_tribe_key_grants_key').on(table.tribeKeyId),
   index('idx_tribe_key_grants_device').on(table.deviceKeyId),
+]);
+
+/**
+ * Per-tribe wrapped copies of a post's data-encryption key (DEK).
+ *
+ * Posts with encryption_mode='post_dek' are encrypted once with a random
+ * per-post AES-256-GCM key. That key is wrapped (AES-GCM) under the group key
+ * of every private tribe the post is visible in: its home tribe plus every
+ * tribe it has been shared into. A member of any of those tribes unwraps the
+ * DEK with the tribe key they already hold and decrypts body, title, images
+ * and comments. post_id is ALWAYS the source post id, never a share row.
+ */
+export const postDekGrants = pgTable('post_dek_grants', {
+  id: text('id').primaryKey(),                    // `pdg-${postId}-${tribeId}`
+  postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
+  tribeId: text('tribe_id').notNull().references(() => tribes.id, { onDelete: 'cascade' }),
+  tribeKeyId: text('tribe_key_id').notNull().references(() => tribeKeys.id), // key version the DEK is wrapped under
+  wrappedKey: text('wrapped_key').notNull(),      // Base64: AES-GCM(tribeKey, rawDEK)
+  wrapIv: text('wrap_iv').notNull(),              // Base64: IV for the wrapping
+  grantedBy: text('granted_by').notNull().references(() => users.id),
+  createdAt: timestamp('created_at', { withTimezone: true }).default(sql`NOW()`),
+}, (table) => [
+  index('idx_post_dek_grants_post').on(table.postId),
+  index('idx_post_dek_grants_tribe').on(table.tribeId),
+  uniqueIndex('post_dek_grants_post_tribe_unique').on(table.postId, table.tribeId),
 ]);
 
 export const vibes = pgTable('vibes', {
@@ -962,10 +1008,15 @@ export const mediaFiles = pgTable('media_files', {
   encrypted: boolean('encrypted').default(false),
   encryptionMeta: text('encryption_meta'),    // JSON: { algo, iv, salt } for E2E
   publicUrl: text('public_url'),              // CDN URL (public bucket only)
+  // Source post this file belongs to (set when the post is created). Lets the media
+  // route authorize viewers of a SHARED encrypted post through post_dek_grants even
+  // when they share no tribe with the file owner.
+  postId: text('post_id').references(() => posts.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).default(sql`NOW()`),
   deletedAt: timestamp('deleted_at', { withTimezone: true }), // Soft delete
 }, (table) => [
-  index('idx_media_files_user').on(table.userId, table.createdAt)
+  index('idx_media_files_user').on(table.userId, table.createdAt),
+  index('idx_media_files_post').on(table.postId),
 ]);
 
 // ============================================================
