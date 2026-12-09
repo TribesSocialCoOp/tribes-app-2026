@@ -451,6 +451,8 @@ export const posts = pgTable('posts', {
   uniqueIndex('posts_tribe_slug_unique').on(table.tribeId, table.slug).where(sql`tribe_id IS NOT NULL`),
   uniqueIndex('posts_standalone_slug_unique').on(table.slug).where(sql`tribe_id IS NULL`),
   index('idx_posts_source').on(table.sourcePostId).where(sql`kind = 'share'`),
+  // One share per (source, tribe). Safe to create before the backfill: no row has kind='share' until it runs.
+  uniqueIndex('idx_posts_share_unique').on(table.sourcePostId, table.tribeId).where(sql`kind = 'share' AND source_post_id IS NOT NULL`),
   // A share must point at a source unless it has already been tombstoned.
   check('posts_share_shape', sql`(${table.kind} = 'post' AND ${table.sourcePostId} IS NULL) OR (${table.kind} = 'share' AND ${table.tribeId} IS NOT NULL AND (${table.sourcePostId} IS NOT NULL OR ${table.isRemoved} = true))`),
 ]);

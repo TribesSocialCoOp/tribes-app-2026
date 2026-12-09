@@ -13,6 +13,7 @@ import { moodsData } from '@/lib/moods-data';
 import { resolveNsfwGate } from '@/lib/age-verification/nsfw-gate';
 import { computePasskeyStatus } from '@/lib/crypto/passkey-lifecycle';
 import { hydratePostRows, canonicalPostId, type PostHydration } from './post-hydration';
+import { dedupeByCanonical } from './feed-dedupe';
 
 /**
  * Helper: Batch-fetch live avatars and names for a set of user IDs.
@@ -197,23 +198,7 @@ export async function getUnifiedFeed(params: UnifiedFeedParams): Promise<Communi
   // Deduplicate by CANONICAL post: a post can appear as ring-post AND mood-stream,
   // and a cross-posted post appears once per tribe the viewer belongs to. Keep the
   // source when the viewer can see it, else the earliest share (plan §3.3).
-  const byCanonical = new Map<string, CommunicationItem>();
-  const order: string[] = [];
-  for (const item of items) {
-    const key = item.sourcePostId ?? item.id;
-    const existing = byCanonical.get(key);
-    if (!existing) {
-      byCanonical.set(key, item);
-      order.push(key);
-      continue;
-    }
-    const existingIsShare = existing.kind === 'share';
-    const itemIsShare = item.kind === 'share';
-    if (existingIsShare && (!itemIsShare || item.timestamp.getTime() < existing.timestamp.getTime())) {
-      byCanonical.set(key, item);
-    }
-  }
-  const deduped = order.map(k => byCanonical.get(k)!);
+  const deduped = dedupeByCanonical(items);
 
   // ── Enrichment (Task 2.1 + Emote View Fix) ────────────────────────────────
   // Vibes are keyed on the canonical id (a share's reactions live on its source).

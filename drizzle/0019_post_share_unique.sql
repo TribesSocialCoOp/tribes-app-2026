@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "idx_posts_share_unique" ON "posts" USING btree ("source_post_id","tribe_id") WHERE kind = 'share' AND source_post_id IS NOT NULL;
