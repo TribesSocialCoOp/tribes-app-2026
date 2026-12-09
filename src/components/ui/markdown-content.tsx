@@ -12,6 +12,7 @@ import remarkGfm from 'remark-gfm';
 import DOMPurify from 'isomorphic-dompurify';
 import { cn } from '@/lib/utils';
 import type { Ring } from '@/lib/types';
+import type { PostKeyContext } from '@/lib/crypto/post-content-key';
 import Link from 'next/link';
 import { BlurReveal, useAutoReblur } from '@/components/ui/blur-reveal';
 import { resolveEmojiShortcode } from '@/lib/emoji-data';
@@ -154,6 +155,8 @@ interface MarkdownContentProps {
   ring?: Ring;
   /** Tribe ID — required for tribe-encrypted image decryption */
   tribeId?: string;
+  /** Share-aware key context (DEK posts); forwarded to EncryptedImage */
+  keyContext?: PostKeyContext;
   /** Callback when an inline image is clicked (for lightbox) */
   onImageClick?: (imageIndex: number) => void;
   /** Blur inline images until tapped (issue #32 — NSFW media in adult tribes). */
@@ -174,6 +177,7 @@ export function MarkdownContent({
   postId,
   ring,
   tribeId,
+  keyContext,
   onImageClick,
   blurImages,
 }: MarkdownContentProps) {
@@ -216,6 +220,7 @@ export function MarkdownContent({
                 postId={postId}
                 ring={ring}
                 tribeId={tribeId}
+                keyContext={keyContext}
                 alt={alt || `Image ${index}`}
                 onClick={() => onImageClick?.(arrayIdx)}
                 blur={blurImages}
@@ -268,6 +273,7 @@ function InlineEncryptedImage({
   postId,
   ring,
   tribeId,
+  keyContext,
   alt,
   onClick,
   blur,
@@ -276,6 +282,7 @@ function InlineEncryptedImage({
   postId: string;
   ring?: Ring;
   tribeId?: string;
+  keyContext?: PostKeyContext;
   alt: string;
   onClick?: () => void;
   blur?: boolean;
@@ -303,6 +310,7 @@ function InlineEncryptedImage({
         postId={postId}
         ring={ring}
         tribeId={tribeId}
+                keyContext={keyContext}
         alt={alt}
         className="max-w-full max-h-[500px] w-auto h-auto rounded-md border bg-muted/20 object-contain"
       />

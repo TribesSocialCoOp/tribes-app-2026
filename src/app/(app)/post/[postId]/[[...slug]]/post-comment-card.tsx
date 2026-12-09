@@ -3,6 +3,7 @@
 import React from 'react';
 import { CommentCard } from '@/components/content/comment-card';
 import type { DiscussionComment } from '@/lib/types';
+import type { PostKeyContext } from '@/lib/crypto/post-content-key';
 
 interface PostCommentCardProps {
   comment: DiscussionComment;
@@ -13,6 +14,7 @@ interface PostCommentCardProps {
   onCommentAdded: (newReply?: DiscussionComment) => void;
   tribeId?: string;
   isPublic?: boolean;
+  keyContext?: PostKeyContext;
 }
 
 /**

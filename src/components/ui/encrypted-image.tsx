@@ -5,6 +5,7 @@ import { unwrapPostKey } from '@/lib/crypto/post-encryption';
 import { Loader2, Lock } from 'lucide-react';
 import type { Ring } from '@/lib/types';
 import { useUser } from '@/hooks/use-user';
+import { resolvePostContentKey, type PostKeyContext } from '@/lib/crypto/post-content-key';
 
 interface EncryptedImageProps {
   fileId: string;
@@ -13,6 +14,12 @@ interface EncryptedImageProps {
   ring?: Ring;
   /** Tribe ID — required for tribe group key decryption */
   tribeId?: string;
+  /**
+   * Share-aware key context (encryptionMode, sourcePostId, decryptVia). When
+   * given, the content key is resolved through it (DEK for post_dek posts),
+   * which is what lets a member of tribe B open an image shared from tribe A.
+   */
+  keyContext?: PostKeyContext;
   alt?: string;
   className?: string;
   /**
@@ -23,7 +30,7 @@ interface EncryptedImageProps {
   onBlobReady?: (blob: Blob) => void;
 }
 
-export function EncryptedImage({ fileId, postId, ring, tribeId, alt, className, onBlobReady }: EncryptedImageProps) {
+export function EncryptedImage({ fileId, postId, ring, tribeId, keyContext, alt, className, onBlobReady }: EncryptedImageProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -56,17 +63,16 @@ export function EncryptedImage({ fileId, postId, ring, tribeId, alt, className, 
         // 3. Determine the correct decryption key based on ring type
         let decryptionKey: CryptoKey;
 
-        if (ring === 'tribes' && tribeId) {
-          // TRIBE PATH: Try tribe group key first, then fall back to key grants
-          const { getTribeKey } = await import('@/lib/crypto/key-store');
-          const cachedTribeKey = user?.id ? await getTribeKey(user.id, tribeId) : null;
+        if (ring === 'tribes' && (tribeId || keyContext)) {
+          // TRIBE PATH: post content key (DEK or tribe group key), then key grants
+          const ctx: PostKeyContext = keyContext ?? { id: postId, tribeId, ring: 'tribes' };
+          const contentKey = await resolvePostContentKey(ctx, user?.id);
 
-          if (cachedTribeKey) {
-            // Direct tribe key decryption — no key grant unwrapping needed
-            decryptionKey = cachedTribeKey.key;
+          if (contentKey) {
+            decryptionKey = contentKey;
           } else {
             // Fallback: pairwise key grants (tribe key not yet distributed)
-            decryptionKey = await resolveKeyFromGrants(postId);
+            decryptionKey = await resolveKeyFromGrants(ctx.sourcePostId ?? postId);
           }
         } else if (ring === 'journal') {
           // JOURNAL PATH: personal key only
@@ -109,7 +115,7 @@ export function EncryptedImage({ fileId, postId, ring, tribeId, alt, className, 
       active = false;
       if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
     };
-  }, [fileId, postId, ring, tribeId, user?.id]);
+  }, [fileId, postId, ring, tribeId, keyContext?.encryptionMode, keyContext?.sourcePostId, keyContext?.decryptVia?.length, user?.id]);
 
   if (loading) {
     return (

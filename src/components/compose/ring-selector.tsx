@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
 import type { Ring } from '@/lib/types';
-import { BookLock, Heart, Users, Tent, ChevronDown, Loader2 } from 'lucide-react';
+import { BookLock, Heart, Users, Tent, ChevronDown, Loader2, Lock, Globe } from 'lucide-react';
 import { getMyTribesList } from '@/lib/actions/content-actions';
 
 const RING_OPTIONS: { value: Ring; label: string; emoji: string; icon: React.ElementType; description: string }[] = [
@@ -41,7 +41,7 @@ export function RingSelector({
   onTribesLoaded,
   defaultTribeId,
 }: RingSelectorProps) {
-  const [tribes, setTribes] = useState<{ id: string; name: string }[]>([]);
+  const [tribes, setTribes] = useState<{ id: string; name: string; isPublic: boolean; isNsfw: boolean }[]>([]);
   const [loadingTribes, setLoadingTribes] = useState(false);
   const [open, setOpen] = useState(false);
 
@@ -78,6 +78,17 @@ export function RingSelector({
       const next = selectedTribeIds.filter(id => id !== tribeId);
       onTribeIdsChange(next);
     }
+  };
+
+  // Cross-posting rules (primary post + shares): a post travels only between
+  // tribes of the same privacy, and 18+ content stays inside 18+ tribes. The
+  // first selected tribe sets the shape; incompatible tribes are disabled.
+  const anchor = selectedTribeIds.length > 0 ? tribes.find(t => t.id === selectedTribeIds[0]) : undefined;
+  const incompatibleReason = (t: { id: string; isPublic: boolean; isNsfw: boolean }): string | null => {
+    if (!anchor || selectedTribeIds.includes(t.id)) return null;
+    if (t.isPublic !== anchor.isPublic) return anchor.isPublic ? 'Public posts stay in public tribes' : 'Private posts stay in private tribes';
+    if (t.isNsfw !== anchor.isNsfw) return anchor.isNsfw ? '18+ posts stay in 18+ tribes' : 'Everyday posts stay out of 18+ tribes';
+    return null;
   };
 
   const selected = RING_OPTIONS.find(r => r.value === value)!;
@@ -146,18 +157,31 @@ export function RingSelector({
               </p>
             ) : (
               <div className="space-y-1 max-h-40 overflow-y-auto">
-                {tribes.map(tribe => (
-                  <div key={tribe.id} className="flex items-center gap-2 px-2 py-1">
+                {tribes.map(tribe => {
+                  const reason = incompatibleReason(tribe);
+                  return (
+                  <div key={tribe.id} className={cn("flex items-center gap-2 px-2 py-1", reason && "opacity-50")} title={reason ?? undefined}>
                     <Checkbox
                       id={`tribe-${tribe.id}`}
                       checked={selectedTribeIds.includes(tribe.id)}
+                      disabled={!!reason}
                       onCheckedChange={(checked) => handleTribeToggle(tribe.id, !!checked)}
                     />
-                    <Label htmlFor={`tribe-${tribe.id}`} className="text-sm font-normal cursor-pointer">
-                      {tribe.name}
+                    <Label htmlFor={`tribe-${tribe.id}`} className="text-sm font-normal cursor-pointer flex items-center gap-1.5 min-w-0">
+                      {tribe.isPublic
+                        ? <Globe className="h-3 w-3 text-muted-foreground shrink-0" aria-label="Public tribe" />
+                        : <Lock className="h-3 w-3 text-emerald-500 shrink-0" aria-label="Private tribe" />}
+                      <span className="truncate">{tribe.name}</span>
+                      {tribe.isNsfw && <span className="text-[9px] font-bold text-destructive">18+</span>}
                     </Label>
                   </div>
-                ))}
+                  );
+                })}
+                {selectedTribeIds.length > 1 && (
+                  <p className="text-[11px] text-muted-foreground px-2 pt-1">
+                    Posts once to {tribes.find(t => t.id === selectedTribeIds[0])?.name ?? 'the first tribe'} and shares it to the rest.
+                  </p>
+                )}
               </div>
             )}
           </div>

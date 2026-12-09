@@ -23,7 +23,7 @@ import {
   ResponsiveMenuSeparator,
   ResponsiveMenuTrigger,
 } from "@/components/ui/responsive-menu";
-import { MessageSquareText, Rss, Loader2, Smile, Send, Megaphone, Pin, Lock, Trash2, Pencil, MoreVertical, Flag, UserRoundX, Link2, ShieldAlert, ChevronDown, ChevronRight } from "lucide-react";
+import { MessageSquareText, Rss, Loader2, Smile, Send, Megaphone, Pin, Lock, Trash2, Pencil, MoreVertical, Flag, UserRoundX, Link2, ShieldAlert, ChevronDown, ChevronRight, Share2 } from "lucide-react";
 import { cn, countAllComments, insertReplyIntoTree } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import { useUser } from '@/hooks/use-user';
@@ -45,6 +45,10 @@ import { PinToWallDialog } from '@/components/dialogs/pin-to-wall-dialog';
 import { InlineReplyBox } from '@/components/content/inline-reply-box';
 import { ModRemovalDialog } from '@/components/dialogs/mod-removal-dialog';
 import { CardFooterButton } from '@/components/content/card-footer-button';
+import { ShareAttribution, SharedToChip } from '@/components/content/share-attribution';
+import { SharePostDialog } from '@/components/dialogs/share-post-dialog';
+import { postKeyContext } from '@/lib/crypto/post-content-key';
+import type { TribePost } from '@/lib/types';
 
 
 export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }) => {
@@ -59,6 +63,29 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
 
   const isPost = item.type === 'mood-stream' || item.type === 'ring-post';
   const isOwnPost = isPost && !!user?.id && item.authorId === user.id;
+  // Share model: a ring-post may be a share of a post in another tribe.
+  const isShare = item.kind === 'share';
+  const isSharer = !!user?.id && item.sharedById === user.id;
+  const keyContext = postKeyContext({ ...item, tribeId: item.tribeId ?? null });
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [confirmRetract, setConfirmRetract] = useState(false);
+  // The share dialog takes a TribePost-shaped object; it only needs id + key context.
+  const shareDialogPost: TribePost | null = shareDialogOpen ? ({
+    id: item.id,
+    kind: item.kind,
+    sourcePostId: item.sourcePostId,
+    encryptionMode: item.encryptionMode,
+    decryptVia: item.decryptVia,
+    sourceTribe: item.sourceTribe,
+    tribeId: item.tribeId,
+    ring: item.ring,
+    authorId: item.authorId ?? '',
+    authorName: item.sender ?? '',
+    authorAvatarFallback: item.avatarFallback ?? '',
+    content: item.content ?? '',
+    timestamp: item.timestamp,
+    title: item.title,
+  } as TribePost) : null;
 
   // ── Optimistic vibes (consolidated hook) ──
   const {
@@ -161,19 +188,9 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
     try {
       // Encrypt comment if post is encrypted (private tribe)
       let encPayload: { ciphertextBase64: string; iv: string } | undefined;
-      if (item.isEncrypted && item.tribeId) {
-        const { getTribeKey } = await import('@/lib/crypto/key-store');
-        const cachedTribeKey = user?.id ? await getTribeKey(user.id, item.tribeId) : null;
-        if (!cachedTribeKey) {
-          throw new Error('Encryption keys have not synced yet. Please wait a moment and try again.');
-        }
-        const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-        const { toBase64 } = await import('@/lib/crypto/encoding');
-        const encrypted = await encryptWithTribeKey(replyText.trim(), cachedTribeKey.key);
-        encPayload = {
-          ciphertextBase64: toBase64(encrypted.ciphertext),
-          iv: encrypted.iv,
-        };
+      if (item.isEncrypted && (item.tribeId || item.encryptionMode === 'post_dek')) {
+        const { encryptForPost } = await import('@/lib/crypto/post-content-key');
+        encPayload = await encryptForPost(replyText.trim(), keyContext, user?.id);
       }
 
       const result = await createComment(item.id, replyText.trim(), undefined, encPayload);
@@ -281,6 +298,19 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
                 <> • from <Link href={`/tribes/${item.tribeId}`} className="font-medium text-primary hover:underline">{item.tribeName}</Link></>
               )}
             </CardDescription>
+            {isShare && (
+              <ShareAttribution
+                className="mt-1"
+                sharedByName={item.sharedByName}
+                sharedById={item.sharedById}
+                sharedAt={item.sharedAt}
+                sourceTribe={item.sourceTribe}
+                sourcePostId={item.sourcePostId}
+                sourceSlug={item.sourceSlug}
+                caption={item.shareCaption}
+              />
+            )}
+            {!isShare && isPost && <SharedToChip className="mt-1" sharedToTribes={item.sharedToTribes} />}
           </div>
           <div className="ml-auto pl-2 text-muted-foreground flex items-center gap-1">
             {isPost && (
@@ -322,6 +352,17 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
                       )}
                     </ResponsiveMenuItem>
                   <ResponsiveMenuSeparator />
+                  {item.type === 'ring-post' && item.ring === 'tribes' && item.tribeId && (
+                    <ResponsiveMenuItem onClick={() => setShareDialogOpen(true)} data-testid="menu-share-to-tribe">
+                      <Share2 className="mr-2 h-4 w-4" /> Share to another tribe
+                    </ResponsiveMenuItem>
+                  )}
+                  {isShare && (isSharer || isOwnPost || isTribeSpeaker) && (
+                    <ResponsiveMenuItem className="text-destructive focus:text-destructive" onClick={() => setConfirmRetract(true)} data-testid="menu-remove-share">
+                      <Trash2 className="mr-2 h-4 w-4" /> Remove from {item.tribeName ?? 'this tribe'}
+                    </ResponsiveMenuItem>
+                  )}
+                  {item.type === 'ring-post' && item.ring === 'tribes' && item.tribeId && <ResponsiveMenuSeparator />}
                   {isTribeSpeaker && item.type === 'ring-post' && item.tribeId && (
                     <>
                       <ResponsiveMenuItem onClick={async () => {
@@ -368,7 +409,7 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
                       </ResponsiveMenuItem>
                     </>
                   )}
-                  {isOwnPost && (
+                  {isOwnPost && !isShare && (
                     <>
                       <ResponsiveMenuItem onClick={() => handleOpenEditPostDialog(item)}>
                         <Pencil className="mr-2 h-4 w-4" /> Edit Post
@@ -380,7 +421,7 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
                       )}
                     </>
                   )}
-                  {isTribeSpeaker && !isOwnPost && item.tribeId && (
+                  {isTribeSpeaker && !isOwnPost && item.tribeId && !isShare && (
                     <ResponsiveMenuItem className="text-destructive focus:text-destructive" onClick={() => setModRemoveOpen(true)}>
                       <ShieldAlert className="mr-2 h-4 w-4" /> Remove Post (Mod)
                     </ResponsiveMenuItem>
@@ -446,7 +487,7 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
                     >
                       <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors z-10" />
                       {item.isEncrypted ? (
-                        <EncryptedImage fileId={urlOrId} postId={item.id} ring={item.ring} tribeId={item.tribeId} alt={`${item.imageAlt || "Communication media"} ${idx + 1}`} className={cn(
+                        <EncryptedImage fileId={urlOrId} postId={item.id} ring={item.ring} tribeId={item.tribeId} keyContext={keyContext} alt={`${item.imageAlt || "Communication media"} ${idx + 1}`} className={cn(
                           "transition-transform duration-300 group-hover:scale-105",
                           headerImages.length === 1
                             ? "max-w-full max-h-[500px] w-auto h-auto object-contain"
@@ -481,6 +522,7 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
           postId={item.id}
           ring={item.ring}
           tribeId={item.tribeId}
+          keyContext={keyContext}
           blurImages={blurActive}
           onImageClick={(idx) => { setLightboxIndex(idx); setLightboxOpen(true); }}
         />}
@@ -611,6 +653,7 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
               onCommentAdded={handleCommentAdded}
               tribeId={item.tribeId}
               isPublic={!item.isEncrypted}
+              keyContext={keyContext}
             />
           ))}
         </div>
@@ -636,19 +679,9 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
             try {
               // Encrypt comment if post is encrypted (private tribe)
               let encPayload: { ciphertextBase64: string; iv: string } | undefined;
-              if (item.isEncrypted && item.tribeId) {
-                const { getTribeKey } = await import('@/lib/crypto/key-store');
-                const cachedTribeKey = user?.id ? await getTribeKey(user.id, item.tribeId) : null;
-                if (!cachedTribeKey) {
-                  throw new Error('Encryption keys have not synced yet. Please wait a moment and try again.');
-                }
-                const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-                const { toBase64 } = await import('@/lib/crypto/encoding');
-                const encrypted = await encryptWithTribeKey(content.trim(), cachedTribeKey.key);
-                encPayload = {
-                  ciphertextBase64: toBase64(encrypted.ciphertext),
-                  iv: encrypted.iv,
-                };
+              if (item.isEncrypted && (item.tribeId || item.encryptionMode === 'post_dek')) {
+                const { encryptForPost } = await import('@/lib/crypto/post-content-key');
+                encPayload = await encryptForPost(content.trim(), keyContext, user?.id);
               }
 
               const result = await createComment(item.id, content.trim(), undefined, encPayload);
@@ -676,6 +709,31 @@ export const IntercomFeedItem: React.FC<{ item: CommunicationItem }> = ({ item }
         postId={item.id}
         ring={item.ring}
         tribeId={item.tribeId}
+        keyContext={keyContext}
+      />
+      <SharePostDialog
+        isOpen={shareDialogOpen}
+        onOpenChange={setShareDialogOpen}
+        post={shareDialogPost}
+        onShared={() => router.refresh()}
+      />
+      <ConfirmActionDialog
+        open={confirmRetract}
+        onOpenChange={setConfirmRetract}
+        title="Remove from this tribe"
+        description="This removes the shared post from this tribe only. The original post and its comments are not affected."
+        confirmText="Remove"
+        destructive={true}
+        onConfirm={async () => {
+          try {
+            const { deleteShare } = await import('@/lib/actions/content-actions');
+            await deleteShare(item.id);
+            toast({ title: 'Share removed', description: 'The post no longer appears in that tribe.' });
+            setIsDeleted(true);
+          } catch (e) {
+            toast({ title: 'Error', description: e instanceof Error ? e.message : 'Could not remove share.', variant: 'destructive' });
+          }
+        }}
       />
 
       <ConfirmActionDialog

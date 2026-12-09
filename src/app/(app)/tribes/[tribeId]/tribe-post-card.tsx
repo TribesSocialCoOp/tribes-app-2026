@@ -13,7 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { UserAvatar } from "@/components/ui/user-avatar";
-import { Smile, SquareArrowUp, MessageSquareText, MoreVertical, Flag, Rss, RefreshCcw, Pin, Trash2, ShieldAlert, Pencil, Lock, Globe, UserRoundX, Send, Loader2, Link2, ChevronDown, ChevronRight } from "lucide-react";
+import { Smile, SquareArrowUp, MessageSquareText, MoreVertical, Flag, Rss, RefreshCcw, Pin, Trash2, ShieldAlert, Pencil, Lock, Globe, UserRoundX, Send, Loader2, Link2, ChevronDown, ChevronRight, Share2 } from "lucide-react";
 import { createComment } from '@/lib/actions/content-actions';
 import { useToast } from '@/hooks/use-toast';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -47,6 +47,9 @@ import { RoleBadge } from '@/components/ui/role-badge';
 import { buildPostPath } from '@/lib/utils/slugify';
 import { profilePath } from '@/lib/utils/paths';
 import { CardFooterButton } from '@/components/content/card-footer-button';
+import { ShareAttribution, SharedToChip } from '@/components/content/share-attribution';
+import { SharePostDialog } from '@/components/dialogs/share-post-dialog';
+import { postKeyContext } from '@/lib/crypto/post-content-key';
 
 interface TribePostCardProps {
   post: TribePost;
@@ -75,6 +78,14 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
 
   const isMember = state.isMember;
   const displayTime = useTimeSince(post.timestamp);
+
+  // ── Share model (primary post + shares) ──
+  const isShare = post.kind === 'share';
+  const isSharer = !!currentUserId && post.sharedById === currentUserId;
+  // Share-aware decryption context: a share decrypts via the SOURCE's DEK grants.
+  const keyContext = postKeyContext(post, tribeId);
+  const [isShareDialogOpen, setIsShareDialogOpen] = useState(false);
+  const [isRetractDialogOpen, setIsRetractDialogOpen] = useState(false);
 
   const isTribeFounder = state.tribe?.createdBy === currentUserId || memberRoleMap.get(currentUserId || '') === 'founder';
   const isTribeLeader = isTribeFounder || isTribeSpeaker || isGlobalAdmin;
@@ -146,18 +157,10 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
       // Encrypt comment for private tribes
       let encPayload: { ciphertextBase64: string; iv: string } | undefined;
       if (tribeId && state.tribe && !state.tribe.isPublic) {
-        const { getTribeKey } = await import('@/lib/crypto/key-store');
-        const cachedTribeKey = user?.id ? await getTribeKey(user.id, tribeId) : null;
-        if (!cachedTribeKey) {
-          throw new Error('Encryption keys have not synced yet. Please wait a moment and try again.');
-        }
-        const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-        const { toBase64 } = await import('@/lib/crypto/encoding');
-        const encrypted = await encryptWithTribeKey(inlineReplyText.trim(), cachedTribeKey.key);
-        encPayload = {
-          ciphertextBase64: toBase64(encrypted.ciphertext),
-          iv: encrypted.iv,
-        };
+        // post_dek posts encrypt comments with the DEK (readable in every tribe
+        // the post is shared to); legacy posts with the tribe key.
+        const { encryptForPost } = await import('@/lib/crypto/post-content-key');
+        encPayload = await encryptForPost(inlineReplyText.trim(), keyContext, user?.id);
       }
 
       const result = await createComment(post.id, inlineReplyText.trim(), undefined, encPayload);
@@ -192,29 +195,30 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
       try {
         const effectiveTribeId = post.tribeId || tribeId;
 
-        if (effectiveTribeId) {
-          // TRIBE PATH: try tribe group key first
-          const { getTribeKey } = await import('@/lib/crypto/key-store');
-          const cachedTribeKey = user?.id ? await getTribeKey(user.id, effectiveTribeId) : null;
+        if (effectiveTribeId || post.encryptionMode === 'post_dek') {
+          // TRIBE PATH: post content key (per-post DEK, or the tribe group key for legacy posts)
+          const { resolvePostContentKey } = await import('@/lib/crypto/post-content-key');
+          const contentKey = await resolvePostContentKey(keyContext, user?.id);
 
-          if (cachedTribeKey) {
-            const { decryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
+          if (contentKey) {
+            const { decryptWithPostKey } = await import('@/lib/crypto/post-encryption');
             const { fromBase64 } = await import('@/lib/crypto/encoding');
             const ciphertextBuffer = fromBase64(post.ciphertextBase64!);
-            const plaintext = await decryptWithTribeKey(
-              ciphertextBuffer,
-              post.encryptionIv!,
-              cachedTribeKey.key,
-            );
+            const plaintext = await decryptWithPostKey(ciphertextBuffer, post.encryptionIv!, contentKey);
             let titlePlain: string | null = null;
             if (post.titleCiphertextBase64 && post.titleIv) {
-              titlePlain = await decryptWithTribeKey(fromBase64(post.titleCiphertextBase64), post.titleIv, cachedTribeKey.key);
+              titlePlain = await decryptWithPostKey(fromBase64(post.titleCiphertextBase64), post.titleIv, contentKey);
             }
             if (active) {
               setDecryptedContent(plaintext);
               if (titlePlain !== null) setDecryptedTitle(titlePlain);
               setDecryptionStatus('success');
             }
+            return;
+          }
+          if (post.encryptionMode === 'post_dek') {
+            // No tribe key on this device yet for any granted tribe
+            if (active) setDecryptionStatus('missing_key');
             return;
           }
         }
@@ -282,7 +286,8 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
 
     decryptText();
     return () => { active = false; };
-  }, [post.id, post.isEncrypted, post.ciphertextBase64, post.encryptionIv, post.titleCiphertextBase64, post.titleIv, post.tribeId, tribeId, user?.id]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [post.id, post.isEncrypted, post.ciphertextBase64, post.encryptionIv, post.titleCiphertextBase64, post.titleIv, post.tribeId, post.encryptionMode, post.decryptVia?.length, tribeId, user?.id]);
 
   // Display content: decrypted text for encrypted posts, raw content for public
   const displayContent = post.isEncrypted ? (decryptedContent ?? '') : post.content;
@@ -299,7 +304,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
     {post.isRemoved ? (
       /* ── Tombstone: scrubbed content — nothing from the original post is in the DOM ── */
       <div className="p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[120px]">
-        <Badge variant="destructive" className="text-md p-2 px-3">POST REMOVED</Badge>
+        <Badge variant="destructive" className="text-md p-2 px-3">{isShare ? 'SHARED POST UNAVAILABLE' : 'POST REMOVED'}</Badge>
         {post.removalReason && (
           <p className="text-xs text-muted-foreground italic max-w-xs">
             Reason: {post.removalReason}
@@ -391,6 +396,19 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                   </TooltipTrigger><TooltipContent><p>This post has been reported and is under review.</p></TooltipContent></Tooltip></TooltipProvider>
                 )}
               </div>
+              {isShare && (
+                <ShareAttribution
+                  className="mt-1"
+                  sharedByName={post.sharedByName}
+                  sharedById={post.sharedById}
+                  sharedAt={post.sharedAt}
+                  sourceTribe={post.sourceTribe}
+                  sourcePostId={post.sourcePostId}
+                  sourceSlug={post.sourceSlug}
+                  caption={post.shareCaption}
+                />
+              )}
+              {!isShare && <SharedToChip className="mt-1" sharedToTribes={post.sharedToTribes} />}
             </div>
             {isLoggedIn && !post.isRemoved && (
               <div className="flex items-center gap-1">
@@ -436,6 +454,17 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                     )}
                   </ResponsiveMenuItem>
                   <ResponsiveMenuSeparator />
+                  {isMember && (
+                    <ResponsiveMenuItem onClick={() => setIsShareDialogOpen(true)} data-testid="menu-share-to-tribe">
+                      <Share2 className="mr-2 h-4 w-4" /> Share to another tribe
+                    </ResponsiveMenuItem>
+                  )}
+                  {isShare && (isSharer || isCurrentUserAuthor || isTribeSpeaker) && (
+                    <ResponsiveMenuItem className="text-destructive focus:text-destructive" onClick={() => setIsRetractDialogOpen(true)} data-testid="menu-remove-share">
+                      <Trash2 className="mr-2 h-4 w-4" /> Remove from this tribe
+                    </ResponsiveMenuItem>
+                  )}
+                  {(isMember || isShare) && <ResponsiveMenuSeparator />}
                   {isTribeSpeaker && (
                     <>
                       <ResponsiveMenuItem onClick={() => handleOpenPromoteDialog(post)} disabled={isPromoted}>
@@ -444,7 +473,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                       <ResponsiveMenuItem onClick={() => handleTogglePinPost(post.id)}>
                         <Pin className="mr-2 h-4 w-4" /> {post.isPinned ? "Unpin Post" : "Pin to Top"}
                       </ResponsiveMenuItem>
-                      {isTribeSpeaker && !isCurrentUserAuthor && (
+                      {isTribeSpeaker && !isCurrentUserAuthor && !isShare && (
                         <ResponsiveMenuItem className="text-destructive focus:text-destructive" onClick={() => handleOpenModRemoveDialog(post)}>
                           <ShieldAlert className="mr-2 h-4 w-4" /> Remove Post (Mod)
                         </ResponsiveMenuItem>
@@ -470,7 +499,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                       </ResponsiveMenuItem>
                     </>
                   )}
-                  {isCurrentUserAuthor && (
+                  {isCurrentUserAuthor && !isShare && (
                     <>
                       <ResponsiveMenuItem onClick={() => handleOpenEditPostDialog(post)}>
                         <Pencil className="mr-2 h-4 w-4" /> Edit Post
@@ -505,7 +534,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                       )}
                     </>
                   )}
-                  {!isCurrentUserAuthor && canEditSlug && (
+                  {!isCurrentUserAuthor && canEditSlug && !isShare && (
                     <ResponsiveMenuItem onClick={() => setIsEditSlugDialogOpen(true)}>
                       <Link2 className="mr-2 h-4 w-4" /> Edit URL Slug (Mod)
                     </ResponsiveMenuItem>
@@ -566,7 +595,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                       >
                         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors z-10" />
                         {post.isEncrypted ? (
-                          <EncryptedImage fileId={urlOrId} postId={post.id} ring={post.ring || 'tribes'} tribeId={post.tribeId || tribeId} alt={`${post.imageAlt || "Post image"} ${idx + 1}`} className={cn(
+                          <EncryptedImage fileId={urlOrId} postId={post.id} ring={post.ring || 'tribes'} tribeId={post.tribeId || tribeId} keyContext={keyContext} alt={`${post.imageAlt || "Post image"} ${idx + 1}`} className={cn(
                             "transition-transform duration-300 group-hover:scale-105",
                             headerImages.length === 1
                               ? "max-w-full max-h-[500px] w-auto h-auto object-contain"
@@ -637,6 +666,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
               postId={post.id}
               ring={post.ring || 'tribes'}
               tribeId={post.tribeId || tribeId}
+              keyContext={keyContext}
               onImageClick={(idx) => { setLightboxIndex(idx); setLightboxOpen(true); }}
               blurImages={nsfwBlurActive}
             />
@@ -672,6 +702,7 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
                   currentUserId={currentUserId ?? undefined}
                   postAuthorId={post.authorId}
                   tribeId={tribeId}
+                  keyContext={keyContext}
                   onCommentAdded={(newReply?: DiscussionComment) => {
                     if (newReply) {
                       dispatch({ type: 'ADD_COMMENT', payload: { postId: post.id, comment: newReply } });
@@ -772,14 +803,45 @@ export const TribePostCard: React.FC<TribePostCardProps> = ({
         postId={post.id}
         ring="tribes"
         tribeId={tribeId}
+        keyContext={keyContext}
+      />
+
+      <SharePostDialog
+        isOpen={isShareDialogOpen}
+        onOpenChange={setIsShareDialogOpen}
+        post={isShareDialogOpen ? post : null}
+        onShared={() => syncAllData()}
+      />
+
+      <ConfirmActionDialog
+        open={isRetractDialogOpen}
+        onOpenChange={setIsRetractDialogOpen}
+        title="Remove from this tribe"
+        description="This removes the shared post from this tribe only. The original post and its comments are not affected."
+        confirmText="Remove"
+        destructive={true}
+        onConfirm={async () => {
+          try {
+            const { deleteShare } = await import('@/lib/actions/content-actions');
+            await deleteShare(post.id);
+            toast({ title: 'Share removed', description: 'The post no longer appears in this tribe.' });
+            syncAllData();
+          } catch (e) {
+            toast({ title: 'Error', description: e instanceof Error ? e.message : 'Could not remove share.', variant: 'destructive' });
+          }
+        }}
       />
 
       <ConfirmActionDialog
         open={isDeleteDialogOpen}
         onOpenChange={setIsDeleteDialogOpen}
-        title="Delete Post"
-        description="Are you sure you want to delete this post? This action cannot be undone."
-        confirmText="Delete"
+        title={isShare ? 'Remove from this tribe' : 'Delete Post'}
+        description={isShare
+          ? 'This removes the shared post from this tribe only. The original post is not affected.'
+          : (post.sharedToTribes && post.sharedToTribes.length > 0
+            ? 'This post was shared to other tribes. Deleting it leaves a "Deleted by the author" notice everywhere it appeared. This action cannot be undone.'
+            : 'Are you sure you want to delete this post? This action cannot be undone.')}
+        confirmText={isShare ? 'Remove' : 'Delete'}
         destructive={true}
         onConfirm={() => handleDeletePost(post.id)}
       />

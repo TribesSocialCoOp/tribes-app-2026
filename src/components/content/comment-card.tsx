@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useOptimisticVibes } from '@/hooks/use-optimistic-vibes';
 import { useUser } from '@/hooks/use-user';
+import type { PostKeyContext } from '@/lib/crypto/post-content-key';
 import { useCollapsedState } from '@/hooks/use-collapsed-state';
 import { format } from 'date-fns';
 import { UserAvatar } from "@/components/ui/user-avatar";
@@ -63,6 +64,8 @@ interface CommentCardProps {
   onCommentAdded: (newReply?: DiscussionComment) => void; // callback to reload comments after reply
   tribeId?: string; // needed for comment decryption + encryption of replies
   isPublic?: boolean; // tribe public flag — false means comments should be encrypted
+  /** Share-aware key context of the parent post (DEK for post_dek posts). */
+  keyContext?: PostKeyContext;
 }
 
 /**
@@ -70,7 +73,7 @@ interface CommentCardProps {
  * Supports: vibes, reply-to-comment, edit own comment, report, block.
  */
 export const CommentCard: React.FC<CommentCardProps> = ({
-  comment, postId, level = 0, currentUserId, postAuthorId, onCommentAdded, tribeId, isPublic = true,
+  comment, postId, level = 0, currentUserId, postAuthorId, onCommentAdded, tribeId, isPublic = true, keyContext,
 }) => {
   const { toast } = useToast();
   const { user } = useUser();
@@ -116,20 +119,12 @@ export const CommentCard: React.FC<CommentCardProps> = ({
 
     async function decryptComment() {
       try {
-        if (!tribeId) { if (active) setDecryptionStatus('missing_key'); return; }
+        const ctx: PostKeyContext = keyContext ?? { id: postId, tribeId, ring: 'tribes' };
+        if (!tribeId && !keyContext) { if (active) setDecryptionStatus('missing_key'); return; }
 
-        const { getTribeKey } = await import('@/lib/crypto/key-store');
-        const cachedTribeKey = user?.id ? await getTribeKey(user.id, tribeId) : null;
-        if (!cachedTribeKey) { if (active) setDecryptionStatus('missing_key'); return; }
-
-        const { decryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-        const { fromBase64 } = await import('@/lib/crypto/encoding');
-        const ciphertextBuffer = fromBase64(comment.ciphertextBase64!);
-        const plaintext = await decryptWithTribeKey(
-          ciphertextBuffer,
-          comment.encryptionIv!,
-          cachedTribeKey.key,
-        );
+        const { decryptForPost } = await import('@/lib/crypto/post-content-key');
+        const plaintext = await decryptForPost(comment.ciphertextBase64!, comment.encryptionIv!, ctx, user?.id);
+        if (plaintext === null) { if (active) setDecryptionStatus('missing_key'); return; }
         if (active) {
           setDisplayContent(plaintext);
           setDecryptionStatus('success');
@@ -142,7 +137,7 @@ export const CommentCard: React.FC<CommentCardProps> = ({
 
     decryptComment();
     return () => { active = false; };
-  }, [comment.id, comment.isEncrypted, comment.ciphertextBase64, comment.encryptionIv, tribeId, user?.id]);
+  }, [comment.id, comment.isEncrypted, comment.ciphertextBase64, comment.encryptionIv, tribeId, keyContext?.encryptionMode, keyContext?.sourcePostId, keyContext?.decryptVia?.length, user?.id]);
 
   // ── Opportunistic backfill: encrypt legacy plaintext comments ──
   useEffect(() => {
@@ -152,22 +147,18 @@ export const CommentCard: React.FC<CommentCardProps> = ({
     let active = true;
     async function backfill() {
       try {
-        const { getTribeKey } = await import('@/lib/crypto/key-store');
-        const cachedTribeKey = user?.id ? await getTribeKey(user.id, tribeId!) : null;
-        if (!cachedTribeKey) return; // No key available — can't backfill
+        const { resolvePostContentKey } = await import('@/lib/crypto/post-content-key');
+        const ctx: PostKeyContext = keyContext ?? { id: postId, tribeId, ring: 'tribes' };
+        const contentKey = await resolvePostContentKey(ctx, user?.id);
+        if (!contentKey) return; // No key available — can't backfill
 
-        const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-        const { toBase64 } = await import('@/lib/crypto/encoding');
-        const encrypted = await encryptWithTribeKey(comment.content, cachedTribeKey.key);
+        const { reEncryptPost } = await import('@/lib/crypto/post-encryption');
+        const encrypted = await reEncryptPost(comment.content, contentKey);
 
         if (!active) return;
 
         const { backfillEncryptComment } = await import('@/lib/actions/content-actions');
-        await backfillEncryptComment(
-          comment.id,
-          toBase64(encrypted.ciphertext),
-          encrypted.iv,
-        );
+        await backfillEncryptComment(comment.id, encrypted.ciphertextBase64, encrypted.iv);
         console.log(`[CommentCard] Backfilled encryption for comment ${comment.id}`);
       } catch (err) {
         // Silent — backfill is best-effort
@@ -177,7 +168,7 @@ export const CommentCard: React.FC<CommentCardProps> = ({
 
     backfill();
     return () => { active = false; };
-  }, [comment.id, comment.isEncrypted, comment.content, isPublic, tribeId, user?.id]);
+  }, [comment.id, comment.isEncrypted, comment.content, isPublic, tribeId, keyContext?.encryptionMode, keyContext?.sourcePostId, user?.id]);
 
   // ── Reply ──
   const [showReply, setShowReply] = useState(false);
@@ -262,19 +253,9 @@ export const CommentCard: React.FC<CommentCardProps> = ({
   const sendReply = useCallback(async (content: string) => {
     // Encrypt reply for private tribes
     let encPayload: { ciphertextBase64: string; iv: string } | undefined;
-    if (!isPublic && tribeId) {
-      const { getTribeKey } = await import('@/lib/crypto/key-store');
-      const cachedTribeKey = user?.id ? await getTribeKey(user.id, tribeId) : null;
-      if (!cachedTribeKey) {
-        throw new Error('Encryption keys have not synced yet. Please wait a moment and try again.');
-      }
-      const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-      const { toBase64 } = await import('@/lib/crypto/encoding');
-      const encrypted = await encryptWithTribeKey(content.trim(), cachedTribeKey.key);
-      encPayload = {
-        ciphertextBase64: toBase64(encrypted.ciphertext),
-        iv: encrypted.iv,
-      };
+    if (!isPublic && (tribeId || keyContext)) {
+      const { encryptForPost } = await import('@/lib/crypto/post-content-key');
+      encPayload = await encryptForPost(content.trim(), keyContext ?? { id: postId, tribeId, ring: 'tribes' }, user?.id);
     }
 
     const result = await createComment(postId, content.trim(), comment.id, encPayload);
@@ -282,7 +263,7 @@ export const CommentCard: React.FC<CommentCardProps> = ({
       throw new Error(result.serverError as string);
     }
     return result;
-  }, [isPublic, tribeId, postId, comment.id]);
+  }, [isPublic, tribeId, postId, comment.id, keyContext, user?.id]);
 
   const handleSendReply = async () => {
     if (!replyText.trim()) return;
@@ -627,6 +608,7 @@ export const CommentCard: React.FC<CommentCardProps> = ({
               postAuthorId={postAuthorId}
               onCommentAdded={onCommentAdded}
               tribeId={tribeId}
+              keyContext={keyContext}
               isPublic={isPublic}
             />
           ))}

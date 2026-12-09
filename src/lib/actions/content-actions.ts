@@ -1278,7 +1278,7 @@ export async function getEncryptionRecipients(
 /**
  * Returns a lightweight list of the user's tribes for the compose tribe selector.
  */
-export async function getMyTribesList(): Promise<{ id: string; name: string; slug: string | null; description: string | null; cover: string | null; isPublic: boolean; members: number; brandColor: string | null; joinedAsAlias: string | null; joinedAsAvatar: string | null; moods: string[] }[]> {
+export async function getMyTribesList(): Promise<{ id: string; name: string; slug: string | null; description: string | null; cover: string | null; isPublic: boolean; isNsfw: boolean; members: number; brandColor: string | null; joinedAsAlias: string | null; joinedAsAvatar: string | null; moods: string[] }[]> {
   const userId = await getCurrentUserId();
   if (!userId) return [];
   const { db } = await import('@/db');
@@ -1306,6 +1306,7 @@ export async function getMyTribesList(): Promise<{ id: string; name: string; slu
     description: tribes.description,
     cover: tribes.cover,
     isPublic: tribes.isPublic,
+    isNsfw: tribes.isNsfw,
     members: tribes.memberCount,
     brandColor: tribes.brandColor,
   })
@@ -1334,6 +1335,7 @@ export async function getMyTribesList(): Promise<{ id: string; name: string; slu
     return {
       ...t,
       isPublic: t.isPublic ?? true,
+      isNsfw: t.isNsfw ?? false,
       members: t.members ?? 0,
       brandColor: t.brandColor ?? null,
       joinedAsAlias: mem?.joinedAsAlias ?? null,

@@ -97,8 +97,40 @@ export function usePostDecryption(items: CommunicationItem[]) {
       // ── Ring decryption: tribe group key OR key grants ───────
       if (ringItems.length > 0) {
         // Separate tribe-key items from grant-based items
-        const tribeItems = ringItems.filter(item => item.ring === 'tribes' && item.tribeId);
-        const grantItems = ringItems.filter(item => !(item.ring === 'tribes' && item.tribeId));
+        const dekItems = ringItems.filter(item => item.encryptionMode === 'post_dek');
+        const tribeItems = ringItems.filter(item => item.encryptionMode !== 'post_dek' && item.ring === 'tribes' && item.tribeId);
+        const grantItems = ringItems.filter(item => item.encryptionMode !== 'post_dek' && !(item.ring === 'tribes' && item.tribeId));
+
+        // ── Per-post DEK (post_dek): unwrap via any of the viewer's granted tribes ──
+        // This is what lets a share in tribe B decrypt a post that lives in tribe A.
+        if (dekItems.length > 0) {
+          const { resolvePostContentKey } = await import('@/lib/crypto/post-content-key');
+          const { decryptWithPostKey } = await import('@/lib/crypto/post-encryption');
+          const { fromBase64 } = await import('@/lib/crypto/encoding');
+          for (const item of dekItems) {
+            try {
+              const dek = await resolvePostContentKey({
+                id: item.id,
+                sourcePostId: item.sourcePostId,
+                encryptionMode: item.encryptionMode,
+                tribeId: item.tribeId,
+                ring: item.ring,
+                decryptVia: item.decryptVia,
+              }, user?.id);
+              if (!dek) {
+                newDecrypted[item.id] = '🔒 Waiting for encryption keys to sync';
+                continue;
+              }
+              newDecrypted[item.id] = await decryptWithPostKey(fromBase64(item.ciphertextBase64!), item.encryptionIv!, dek);
+              if (item.titleCiphertextBase64 && item.titleIv) {
+                newDecryptedTitles[item.id] = await decryptWithPostKey(fromBase64(item.titleCiphertextBase64), item.titleIv, dek);
+              }
+            } catch (err) {
+              console.error(`[usePostDecryption] DEK decrypt failed for ${item.id}:`, err);
+              newDecrypted[item.id] = '🔒 Decryption failed';
+            }
+          }
+        }
 
         // ── Tribe group key decryption (O(1) — no per-recipient grants) ──
         if (tribeItems.length > 0) {

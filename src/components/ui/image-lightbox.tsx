@@ -6,6 +6,7 @@ import { X, ChevronLeft, ChevronRight, Maximize, ZoomIn, ZoomOut, Download, Shar
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import { cn } from '@/lib/utils';
 import { EncryptedImage } from './encrypted-image';
+import type { PostKeyContext } from '@/lib/crypto/post-content-key';
 import { isSvgUrl } from '@/lib/svg-sanitizer';
 import { downloadImage, shareImage, downloadImageBlob, shareImageBlob } from '@/lib/capacitor/share';
 import { ResponsiveMenu, ResponsiveMenuTrigger, ResponsiveMenuContent, ResponsiveMenuItem } from './responsive-menu';
@@ -21,6 +22,7 @@ interface ImageLightboxProps {
   postId?: string;
   ring?: Ring;
   tribeId?: string;
+  keyContext?: PostKeyContext;
 }
 
 const MIN_SCALE = 1;
@@ -87,7 +89,7 @@ function ZoomToolbar({ scale, wrapperRef }: { scale: number; wrapperRef: React.R
   );
 }
 
-export function ImageLightbox({ images, initialIndex = 0, open, onOpenChange, isEncrypted, postId, ring, tribeId }: ImageLightboxProps) {
+export function ImageLightbox({ images, initialIndex = 0, open, onOpenChange, isEncrypted, postId, ring, tribeId, keyContext }: ImageLightboxProps) {
   const { toast } = useToast();
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const [scale, setScale] = useState(1);
@@ -326,6 +328,7 @@ export function ImageLightbox({ images, initialIndex = 0, open, onOpenChange, is
                   postId={postId}
                   ring={ring}
                   tribeId={tribeId}
+                  keyContext={keyContext}
                   onBlobReady={setCurrentBlob}
                   className="max-w-full max-h-[90vh] object-contain pointer-events-auto shadow-2xl"
                 />

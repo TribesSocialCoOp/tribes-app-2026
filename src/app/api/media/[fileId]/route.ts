@@ -76,6 +76,32 @@ export async function GET(
           authorized = !!shared;
         }
 
+        // Shared posts: the viewer may be in none of the owner's tribes but in a
+        // tribe that holds a share of (or a DEK grant for) the post this file
+        // belongs to (docs/plans/primary-share-model.md §2.3).
+        if (!authorized && file.postId) {
+          const { posts, postDekGrants } = await import('@/db/schema');
+          const viewerTribes = await db.select({ tribeId: tribeMembers.tribeId })
+            .from(tribeMembers).where(eq(tribeMembers.userId, userId));
+          const viewerTribeIds = viewerTribes.map(t => t.tribeId);
+          if (viewerTribeIds.length > 0) {
+            const [viaTribe] = await db.select({ id: posts.id }).from(posts)
+              .where(and(
+                or(eq(posts.id, file.postId), eq(posts.sourcePostId, file.postId)),
+                inArray(posts.tribeId, viewerTribeIds),
+                eq(posts.isRemoved, false),
+              )).limit(1);
+            if (viaTribe) {
+              authorized = true;
+            } else {
+              const [viaGrant] = await db.select({ id: postDekGrants.id }).from(postDekGrants)
+                .where(and(eq(postDekGrants.postId, file.postId), inArray(postDekGrants.tribeId, viewerTribeIds)))
+                .limit(1);
+              authorized = !!viaGrant;
+            }
+          }
+        }
+
         if (!authorized) {
           return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
         }
