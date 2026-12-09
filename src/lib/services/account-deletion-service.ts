@@ -272,7 +272,10 @@ async function cleanupPosts(userId: string, tx: any = db): Promise<void> {
         removalReason: ACCOUNT_DELETION_REASON,
       }).where(eq(posts.id, post.id));
     } else {
-      // No external comments → safe to hard-delete
+      // No external comments → safe to hard-delete. Shares of it elsewhere
+      // become tombstones first (FK SET NULL + CHECK requires is_removed).
+      const { tombstoneSharesOf } = await import('./post-share-service');
+      await tombstoneSharesOf(post.id, ACCOUNT_DELETION_REASON, tx);
       await tx.delete(postMoodTags).where(eq(postMoodTags.postId, post.id));
       await tx.delete(comments).where(eq(comments.postId, post.id));
       await tx.delete(posts).where(eq(posts.id, post.id));

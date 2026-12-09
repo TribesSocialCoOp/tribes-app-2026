@@ -113,6 +113,14 @@ export async function removePost(payload: RemovePostPayload): Promise<void> {
     canBeReposted: !payload.preventRepost,
     removalReason: payload.reason,
   }).where(eq(posts.id, payload.postId));
+
+  // Removing a SOURCE tombstones every share of it (plan §3.4). Removing a
+  // share only affects that tribe.
+  const [row] = await db.select({ kind: posts.kind }).from(posts).where(eq(posts.id, payload.postId)).limit(1);
+  if (row && row.kind !== 'share') {
+    const { tombstoneSharesOf, SHARE_TOMBSTONE } = await import('./post-share-service');
+    await tombstoneSharesOf(payload.postId, SHARE_TOMBSTONE.SOURCE_REMOVED);
+  }
 }
 
 /**
@@ -196,10 +204,13 @@ export async function getActiveReportsForTribe(tribeId: string): Promise<{ tribe
     reportedAt: r.reportedAt ?? new Date(),
   }));
 
+  const { hydratePostRows, applyHydrationToTribePost } = await import('./post-hydration');
+  const hydration = await hydratePostRows(postsInTribe, null, { includeSharedTo: false });
+
   return {
     tribe,
     reports: activeReports,
-    posts: postsInTribe.map(row => rowToTribePost(row)),
+    posts: postsInTribe.map(row => applyHydrationToTribePost(rowToTribePost(row), row, hydration)),
   };
 }
 
@@ -222,9 +233,12 @@ export async function getActiveGlobalReports(): Promise<{ reports: ReportedPost[
     reportedAt: r.reportedAt ?? new Date(),
   }));
 
+  const { hydratePostRows, applyHydrationToTribePost } = await import('./post-hydration');
+  const hydration = await hydratePostRows(allPosts, null, { includeSharedTo: false });
+
   return {
     reports: activeReports,
-    posts: allPosts.map(row => rowToTribePost(row)),
+    posts: allPosts.map(row => applyHydrationToTribePost(rowToTribePost(row), row, hydration)),
     tribes: allTribes,
   };
 }

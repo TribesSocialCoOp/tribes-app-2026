@@ -613,7 +613,20 @@ export async function resolveContentUrlsToPostIds(contentUrls: string[]): Promis
     }
   }
 
-  return Array.from(postIds);
+  // A reported URL may point at a SHARE; takedowns act on the canonical source
+  // (removePost then tombstones every share of it).
+  const resolved = new Set<string>();
+  for (const id of postIds) {
+    const [row] = await db.select({ kind: posts.kind, sourcePostId: posts.sourcePostId })
+      .from(posts).where(eq(posts.id, id)).limit(1);
+    if (row?.kind === 'share' && row.sourcePostId) {
+      resolved.add(row.sourcePostId);
+    } else {
+      resolved.add(id);
+    }
+  }
+
+  return Array.from(resolved);
 }
 
 /**

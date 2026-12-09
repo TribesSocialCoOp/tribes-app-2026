@@ -2,7 +2,7 @@
 
 import { requireAuth, requireVerifiedEmail, getCurrentUserId, trackContribution } from './shared';
 import { withPublicErrors } from './error-utils';
-import type { TribePost, MoodStreamPost, ReportedPost, Tribe, StoryTopic, SourceArticle, DiscussionComment, Ring, CommunicationItem, PaginatedResult } from '@/lib/types';
+import type { TribePost, MoodStreamPost, ReportedPost, Tribe, StoryTopic, SourceArticle, DiscussionComment, Ring, CommunicationItem, PaginatedResult, PostDekGrantInput } from '@/lib/types';
 import type { PostFormValues } from '@/components/dialogs/create-post-dialog';
 import { postLimiter, commentLimiter, rsvpLimiter, vibeLimiter } from '@/lib/auth/rate-limit';
 import { slugify } from '@/lib/utils/slugify';
@@ -31,7 +31,11 @@ export async function togglePinToWall(postId: string): Promise<{ pinned: boolean
   const { posts } = await import('@/db/schema');
   const { eq, and } = await import('drizzle-orm');
 
-  const [post] = await db.select({ 
+  // Wall pins act on the canonical post, never on a share row.
+  const { resolveCanonicalPostId } = await import('@/lib/services/post-share-service');
+  postId = await resolveCanonicalPostId(postId);
+
+  const [post] = await db.select({
     pinnedToWall: posts.pinnedToWall, 
     authorId: posts.authorId,
     isEncrypted: posts.isEncrypted
@@ -66,6 +70,10 @@ export async function pinEncryptedPostToWall(
   const { rowToTribePost } = await import('@/lib/mappers/post-mapper');
 
   // 1. Fetch source post to verify authorship and encryption status
+  // Wall clones act on the canonical post, never on a share row.
+  const { resolveCanonicalPostId } = await import('@/lib/services/post-share-service');
+  postId = await resolveCanonicalPostId(postId);
+
   const [sourcePost] = await db.select().from(posts).where(eq(posts.id, postId)).limit(1);
   if (!sourcePost) throw new Error('Source post not found');
   if (sourcePost.authorId !== userId) throw new Error('Not authorized');
@@ -236,17 +244,36 @@ export async function getPostById(postId: string): Promise<{
       return null;
     }
 
-    // Fetch author role
+    // Fetch author role (the content author's role in the viewed tribe; a share's
+    // source author may not be a member, which falls back to 'member').
+    const roleAuthorId = row.kind === 'share' && row.sourcePostId
+      ? ((await db.select({ authorId: posts.authorId }).from(posts).where(eq(posts.id, row.sourcePostId)).limit(1))[0]?.authorId ?? row.authorId)
+      : row.authorId;
     const [authorMember] = await db.select({ role: tribeMembers.role })
       .from(tribeMembers)
-      .where(and(eq(tribeMembers.tribeId, row.tribeId), eq(tribeMembers.userId, row.authorId)))
+      .where(and(eq(tribeMembers.tribeId, row.tribeId), eq(tribeMembers.userId, roleAuthorId)))
       .limit(1);
     if (authorMember) authorRole = authorMember.role as 'founder' | 'speaker' | 'member';
   }
 
+  // Shares: join in the source (content, author, encryption, "also in" chips).
+  // A tombstoned share behaves like a removed post. Comments and vibes are
+  // keyed on the CANONICAL (source) id.
+  const { hydratePostRows, applyHydrationToTribePost, canonicalPostId } = await import('@/lib/services/post-hydration');
+  const hydration = await hydratePostRows([row], userId);
+  if (row.kind === 'share') {
+    const hyd = hydration.shares.get(row.id);
+    if (!hyd || hyd.tombstoneReason || !hyd.sourceRow) {
+      console.warn(`[getPostById] Share ${postId} is a tombstone (${hyd?.tombstoneReason ?? 'no source'}).`);
+      return null;
+    }
+  }
+  const canonicalId = canonicalPostId(row);
+  const contentAuthorId = row.kind === 'share' ? hydration.shares.get(row.id)!.sourceRow!.authorId : row.authorId;
+
   // Fetch comments
   const { getCommentsForPost: fetchCommentsService } = await import('@/lib/services/post-service');
-  const commentsData = await fetchCommentsService(postId, userId ?? undefined, row.authorId);
+  const commentsData = await fetchCommentsService(canonicalId, userId ?? undefined, contentAuthorId);
 
   // Fetch vibes (join with users to get reactor names)
   const allVibes = await db.select({
@@ -258,7 +285,7 @@ export async function getPostById(postId: string): Promise<{
   })
   .from(vibes)
   .leftJoin(users, eq(vibes.userId, users.id))
-  .where(and(eq(vibes.targetId, postId), eq(vibes.targetType, 'post')));
+  .where(and(eq(vibes.targetId, canonicalId), eq(vibes.targetType, 'post')));
 
   const hasVibed = userId ? allVibes.some(v => v.userId === userId) : false;
   const selectedVibe = userId
@@ -268,12 +295,12 @@ export async function getPostById(postId: string): Promise<{
   const recentVibes = computeRecentVibes(allVibes);
 
   // Post author gets vibeDetails (who reacted)
-  const isViewerPostAuthor = userId && userId === row.authorId;
+  const isViewerPostAuthor = userId && userId === contentAuthorId;
   const vibeDetails = isViewerPostAuthor
     ? allVibes.map(v => ({ emoji: v.emoji, userId: v.userId, userName: v.userName ?? 'Someone' }))
     : undefined;
 
-  // Fetch author info for live name/avatar syncing
+  // Fetch live name/avatar for the row's own author (the sharer, for a share)
   const [authorUser] = await db.select({ name: users.name, slug: users.slug, avatar: users.avatar })
     .from(users).where(eq(users.id, row.authorId)).limit(1);
 
@@ -289,12 +316,14 @@ export async function getPostById(postId: string): Promise<{
 
   const liveAvatar = isAliasPost ? undefined : (authorUser?.avatar ?? undefined);
   const liveName = isAliasPost ? null : (authorUser?.name ?? null);
-  const post = rowToTribePost(row, commentsData.length > 0 ? commentsData : undefined, liveAvatar, isAliasPost, liveName);
+  const base = rowToTribePost(row, undefined, liveAvatar, isAliasPost, liveName);
+  if (row.kind !== 'share') base.authorSlug = authorUser?.slug ?? undefined;
+  const post = applyHydrationToTribePost(base, row, hydration);
+  post.commentsData = commentsData.length > 0 ? commentsData : undefined;
   post.recentVibes = recentVibes;
   post.vibeDetails = vibeDetails;
   post.hasVibed = hasVibed;
   post.selectedVibe = selectedVibe;
-  post.authorSlug = authorUser?.slug ?? undefined;
 
   return {
     post,
@@ -550,9 +579,11 @@ export async function editPost(postId: string, payload: string | EditPostPayload
     title: posts.title,
     slug: posts.slug,
     tribeId: posts.tribeId,
+    kind: posts.kind,
   }).from(posts).where(eq(posts.id, postId)).limit(1);
 
   if (!post) throw new Error('Post not found.');
+  if (post.kind === 'share') throw new Error('Shared posts are edited from the original post.');
   if (post.authorId !== userId) throw new Error('You can only edit your own posts.');
   if (post.isEncrypted) throw new Error('Use editEncryptedPost for encrypted content.');
 
@@ -587,6 +618,14 @@ export async function editPost(postId: string, payload: string | EditPostPayload
   }
 
   await db.update(posts).set(updateSet).where(eq(posts.id, postId));
+
+  // Shares of this post carry their own tribe-scoped slug derived from the
+  // title: refresh them (with redirects) so links keep working.
+  if (newSlug) {
+    import('@/lib/services/post-share-service').then(({ refreshShareSlugs }) =>
+      refreshShareSlugs(postId, effectiveTitle || data.content.substring(0, 60))
+    ).catch(() => {});
+  }
 
   // Fire-and-forget: re-process @mentions for new content
   import('@/lib/services/mention-service').then(({ processMentions }) =>
@@ -624,9 +663,11 @@ export async function editEncryptedPost(
     isEncrypted: posts.isEncrypted,
     slug: posts.slug,
     tribeId: posts.tribeId,
+    kind: posts.kind,
   }).from(posts).where(eq(posts.id, postId)).limit(1);
 
   if (!post) throw new Error('Post not found.');
+  if (post.kind === 'share') throw new Error('Shared posts are edited from the original post.');
   if (post.authorId !== userId) throw new Error('You can only edit your own posts.');
   if (!post.isEncrypted) throw new Error('Post is not encrypted.');
 
@@ -713,6 +754,21 @@ export async function getCurrentMood(targetUserId?: string): Promise<{ moodTag: 
 
 // ── Private helpers (DRY) ────────────────────────────────────
 
+/**
+ * Links uploaded media files to the post that references them so the media
+ * route can authorize viewers of a SHARED encrypted post via post_dek_grants.
+ * Only opaque fileIds (encrypted uploads) are matched; public CDN URLs are skipped.
+ */
+async function attachMediaToPost(postId: string, refs: Array<string | undefined | null>, ownerId: string): Promise<void> {
+  const ids = refs.filter((r): r is string => !!r && !r.includes('/'));
+  if (ids.length === 0) return;
+  const { db } = await import('@/db');
+  const { mediaFiles } = await import('@/db/schema');
+  const { and, eq, inArray } = await import('drizzle-orm');
+  await db.update(mediaFiles).set({ postId })
+    .where(and(inArray(mediaFiles.id, ids), eq(mediaFiles.userId, ownerId)));
+}
+
 /** Insert post key grants for encrypted posts. */
 async function insertKeyGrants(
   postId: string,
@@ -780,6 +836,12 @@ export interface CreateRingPostPayload {
     /** Encrypted title — same per-post key as the body, its own IV (optional) */
     titleCiphertextBase64?: string;
     titleIv?: string;
+    /**
+     * Private tribes, post_dek mode: the per-post DEK wrapped under EVERY selected
+     * tribe's current group key (including the first/home tribe). Lets the post be
+     * shared across private tribes without re-encrypting (plan §2.3).
+     */
+    dekGrants?: PostDekGrantInput[];
   };
 
   // Link preview metadata (unfurled at compose time)
@@ -818,8 +880,8 @@ export const createRingPost = withPublicErrors(async (payload: CreateRingPostPay
   const initials = (authorName.substring(0, 2)).toUpperCase();
 
   if (payload.ring === 'tribes') {
-    // Tribe ring — reuse existing createTribePost for the first tribe,
-    // then cross-post to additional tribes
+    // Tribe ring — ONE source post in the first tribe, plus a SHARE row in every
+    // other selected tribe (docs/plans/primary-share-model.md).
     if (!payload.tribeIds || payload.tribeIds.length === 0) {
       throw new Error('Select at least one tribe to post to.');
     }
@@ -827,26 +889,56 @@ export const createRingPost = withPublicErrors(async (payload: CreateRingPostPay
     // Without this limit a single request could trigger O(n) DB writes and
     // S3 operations, enabling a DoS via the authenticated post endpoint.
     const MAX_CROSS_POST_TRIBES = 10;
-    if (payload.tribeIds.length > MAX_CROSS_POST_TRIBES) {
+    const tribeIds = [...new Set(payload.tribeIds)];
+    if (tribeIds.length > MAX_CROSS_POST_TRIBES) {
       throw new Error(`You can post to at most ${MAX_CROSS_POST_TRIBES} tribes at once.`);
+    }
+
+    const { tribes: tribesTable, userAliases: aliasesTable } = await import('@/db/schema');
+    const { inArray } = await import('drizzle-orm');
+    const tribeRows = await db.select({ id: tribesTable.id, name: tribesTable.name, isPublic: tribesTable.isPublic, isNsfw: tribesTable.isNsfw })
+      .from(tribesTable).where(inArray(tribesTable.id, tribeIds));
+    if (tribeRows.length !== tribeIds.length) {
+      throw new Error('One of the selected tribes no longer exists.');
+    }
+    const tribeById = new Map(tribeRows.map(t => [t.id, t]));
+    const primaryTribeId = tribeIds[0]!;
+    const primaryTribe = tribeById.get(primaryTribeId)!;
+    const primaryIsPrivate = !(primaryTribe.isPublic ?? true);
+
+    // SECURITY: Mixing rules (plan §2.3). Every selected tribe is checked, not
+    // just the first: private posts only travel between private tribes, public
+    // between public, and 18+ content stays inside 18+ tribes.
+    for (const t of tribeRows) {
+      if (!(t.isPublic ?? true) !== primaryIsPrivate) {
+        throw new Error('Private and public tribes cannot be selected together. Post to them separately.');
+      }
+      if ((t.isNsfw ?? false) !== (primaryTribe.isNsfw ?? false)) {
+        throw new Error('18+ tribes and everyday tribes cannot be selected together.');
+      }
     }
 
     // SECURITY: Reject unencrypted posts to private tribes (defense-in-depth).
     // The client-side ComposeBox should always encrypt for private tribes, but
     // this guard blocks any API-level bypass (modified client, stale code, etc.).
-    const { tribes: tribesTable } = await import('@/db/schema');
-    const [targetTribe] = await db.select({ isPublic: tribesTable.isPublic })
-      .from(tribesTable).where(eq(tribesTable.id, payload.tribeIds[0]!)).limit(1);
-
-    if (targetTribe && !targetTribe.isPublic && !payload.encryption) {
+    if (primaryIsPrivate && !payload.encryption) {
       throw new Error('Private tribe posts must be encrypted. Please reload and try again.');
     }
+    const dekGrants = primaryIsPrivate ? (payload.encryption?.dekGrants ?? []) : [];
+    if (primaryIsPrivate && tribeIds.length > 1) {
+      const granted = new Set(dekGrants.map(g => g.tribeId));
+      if (!tribeIds.every(id => granted.has(id))) {
+        throw new Error('Missing encryption grants for one or more selected tribes. Please sync keys and try again.');
+      }
+    }
+    const encryptionMode = payload.encryption ? (dekGrants.length > 0 ? 'post_dek' : 'tribe_key') : null;
 
-    // Create the primary post in the first tribe
+    // Create the source post in the first tribe. Notifications are orchestrated
+    // below so each member is notified once across every target tribe.
     // SECURITY: Never pass plaintext title to the post creator for encrypted posts —
     // it would leak into the slug (URL-visible metadata). Title is encrypted client-side.
     const { createTribePost: fn } = await import('@/lib/services/post-service');
-    const primaryPost = await fn(payload.tribeIds[0]!, {
+    const primaryPost = await fn(primaryTribeId, {
       title: payload.encryption ? undefined : payload.title,
       content: payload.encryption ? '🔒 Encrypted post' : payload.content.trim(),
       // Encrypted images are uploaded as encrypted blobs — the fileIds stored here
@@ -857,12 +949,13 @@ export const createRingPost = withPublicErrors(async (payload: CreateRingPostPay
     }, userId, {
       name: payload.overrideName,
       avatar: payload.overrideAvatar
-    });
+    }, { skipNotify: true });
 
     // Update with ring metadata + encryption if present
     const updateData: Record<string, unknown> = {
       ring: 'tribes',
       moodTag: payload.moodTag ?? null,
+      encryptionMode,
     };
     if (payload.encryption) {
       updateData.ciphertext = Buffer.from(payload.encryption.ciphertextBase64, 'base64');
@@ -892,17 +985,64 @@ export const createRingPost = withPublicErrors(async (payload: CreateRingPostPay
     if (payload.encryption && payload.encryption.keyGrants.length > 0) {
       await insertKeyGrants(primaryPost.id, payload.encryption.keyGrants);
     }
+    // Store per-tribe wrapped DEKs (post_dek mode)
+    if (dekGrants.length > 0) {
+      const { insertDekGrants } = await import('@/lib/services/post-dek-service');
+      await insertDekGrants(primaryPost.id, dekGrants, userId);
+    }
+    attachMediaToPost(primaryPost.id, [payload.imageUrl, ...(payload.imageUrls ?? [])], userId).catch(() => {});
 
-    // Cross-post to additional tribes
-    if (payload.tribeIds.length > 1) {
-      const { sharePostToTribe } = await import('@/lib/services/post-service');
-      for (const tribeId of payload.tribeIds.slice(1)) {
-        await sharePostToTribe(primaryPost.id, tribeId, userId, 'main_profile');
+    // Notify the home tribe, then each share tribe, each member at most once.
+    const notified = new Set<string>();
+    try {
+      const { notifyTribePost } = await import('@/lib/services/realtime-dispatch');
+      const ids = await notifyTribePost(primaryTribeId, userId, primaryPost.authorName, primaryTribe.name, primaryPost.id, !!payload.encryption);
+      ids.forEach(id => notified.add(id));
+    } catch { /* best-effort */ }
+
+    // Shares in the remaining tribes
+    const sharedToTribes: NonNullable<TribePost['sharedToTribes']> = [];
+    if (tribeIds.length > 1) {
+      // The chosen identity may be an alias; shares reuse it only when it is one.
+      let persona = 'main_profile';
+      if (payload.overrideName && payload.overrideName !== authorName) {
+        const [alias] = await db.select({ alias: aliasesTable.alias }).from(aliasesTable)
+          .where(and(eq(aliasesTable.userId, userId), eq(aliasesTable.alias, payload.overrideName))).limit(1);
+        if (alias) persona = alias.alias;
+      }
+      const { createShare } = await import('@/lib/services/post-share-service');
+      for (const tribeId of tribeIds.slice(1)) {
+        const result = await createShare({
+          sourcePostId: primaryPost.id,
+          targetTribeId: tribeId,
+          sharerId: userId,
+          persona,
+          dekGrant: dekGrants.find(g => g.tribeId === tribeId),
+          notify: true,
+          excludeNotifyUserIds: notified,
+        });
+        result.notifiedUserIds.forEach(id => notified.add(id));
+        sharedToTribes.push({
+          shareId: result.share.id,
+          tribeId,
+          tribeName: tribeById.get(tribeId)?.name ?? '',
+          shareSlug: result.share.slug,
+          sharedById: userId,
+          sharedByName: result.share.authorName,
+          sharedAt: result.share.timestamp,
+        });
       }
     }
 
     trackContribution(userId, 'post', primaryPost.id, `Posted to tribe(s)`);
-    return { ...primaryPost, ring: 'tribes', moodTag: payload.moodTag };
+    return {
+      ...primaryPost,
+      ring: 'tribes',
+      moodTag: payload.moodTag,
+      kind: 'post',
+      encryptionMode: encryptionMode ?? undefined,
+      sharedToTribes: sharedToTribes.length > 0 ? sharedToTribes : undefined,
+    };
   }
 
   // Non-tribe rings: journal, inner_circle, my_people
@@ -958,6 +1098,7 @@ export const createRingPost = withPublicErrors(async (payload: CreateRingPostPay
   if (isEncrypted && payload.encryption!.keyGrants.length > 0) {
     await insertKeyGrants(id, payload.encryption!.keyGrants);
   }
+  attachMediaToPost(id, [payload.imageUrl, ...(payload.imageUrls ?? [])], userId).catch(() => {});
 
   const [created] = await db.select().from(posts).where(eq(posts.id, id)).limit(1);
   const result = rowToTribePost(created!);
@@ -1267,7 +1408,7 @@ export async function repost(postToRepost: TribePost, editedContent: string): Pr
   const userId = await requireAuth();
   await postLimiter.check(userId);
   const { repost: fn } = await import('@/lib/services/post-service');
-  return fn(postToRepost, editedContent);
+  return fn(postToRepost, editedContent, userId);
 }
 
 export async function promotePostToMoods(postId: string, moodSlugs: string[]): Promise<void> {
@@ -1300,10 +1441,14 @@ export const createComment = withPublicErrors(async (
   await commentLimiter.check(userId);
   if (!content.trim() && !encryptionPayload) throw new Error('Comment cannot be empty');
 
-  // Server-side guard: reject unencrypted comments in private tribes
+  // Threads are canonical: a comment written on a share is stored on the source.
+  // The privacy guard runs against the tribe the commenter is viewing (the
+  // share's tribe), whose privacy always matches the source's (share rules).
   const { db } = await import('@/db');
   const { posts: postsTable, tribes: tribesTable } = await import('@/db/schema');
   const { eq } = await import('drizzle-orm');
+  const { resolveCanonicalPostId } = await import('@/lib/services/post-share-service');
+  const canonicalPostId = await resolveCanonicalPostId(postId);
   const [postRow] = await db.select({ tribeId: postsTable.tribeId }).from(postsTable)
     .where(eq(postsTable.id, postId)).limit(1);
   if (postRow?.tribeId) {
@@ -1324,7 +1469,7 @@ export const createComment = withPublicErrors(async (
   }
 
   const { createComment: fn } = await import('@/lib/services/post-service');
-  const comment = await fn(postId, userId, content.trim(), parentCommentId, encryption);
+  const comment = await fn(canonicalPostId, userId, content.trim(), parentCommentId, encryption, postRow?.tribeId ?? null);
   // Fire-and-forget contribution tracking (comment type, not post)
   trackContribution(userId, 'comment', comment.id, `Commented on post ${postId}`);
 
@@ -1416,8 +1561,17 @@ export async function getCommentsForPost(postId: string) {
     }
   }
 
+  // Threads are canonical: resolve a share to its source for the author check.
+  let postAuthorId = post?.authorId ?? undefined;
+  const { resolveCanonicalPostId } = await import('@/lib/services/post-share-service');
+  const canonicalId = await resolveCanonicalPostId(postId);
+  if (canonicalId !== postId) {
+    const [src] = await db.select({ authorId: posts.authorId }).from(posts).where(eq(posts.id, canonicalId)).limit(1);
+    postAuthorId = src?.authorId ?? postAuthorId;
+  }
+
   const { getCommentsForPost: fn } = await import('@/lib/services/post-service');
-  return fn(postId, userId ?? undefined, post?.authorId ?? undefined);
+  return fn(canonicalId, userId ?? undefined, postAuthorId);
 }
 
 // ======== MODERATION SERVICE ========
@@ -1497,12 +1651,85 @@ export async function removePost(payload: { postId: string; reason: string; prev
 export async function deleteOwnPost(postId: string): Promise<void> {
   const userId = await requireAuth();
   const { db } = await import('@/db');
-  const { posts } = await import('@/db/schema');
-  const { eq } = await import('drizzle-orm');
-  const [post] = await db.select({ authorId: posts.authorId }).from(posts).where(eq(posts.id, postId)).limit(1);
+  const { posts, comments, vibes, postMoodTags, postKeyGrants, postSlugRedirects, mediaFiles } = await import('@/db/schema');
+  const { eq, and, inArray } = await import('drizzle-orm');
+  const [post] = await db.select({
+    authorId: posts.authorId,
+    kind: posts.kind,
+    imageUrl: posts.imageUrl,
+    imageUrls: posts.imageUrls,
+  }).from(posts).where(eq(posts.id, postId)).limit(1);
   if (!post) throw new Error('Post not found.');
+
+  // Deleting a share row = retracting the share (sharer, source author or target speaker).
+  if (post.kind === 'share') {
+    const { deleteShare: retract } = await import('@/lib/services/post-share-service');
+    await retract(postId, userId);
+    return;
+  }
+
   if (post.authorId !== userId) throw new Error('You can only delete your own posts.');
-  await db.delete(posts).where(eq(posts.id, postId));
+
+  const { listSharesOfSource, tombstoneSharesOf, SHARE_TOMBSTONE } = await import('@/lib/services/post-share-service');
+  const shares = await listSharesOfSource(postId);
+  if (shares.length === 0) {
+    // No shares anywhere: hard delete as before.
+    await db.delete(posts).where(eq(posts.id, postId));
+    return;
+  }
+
+  // The post has been shared: leave a clean tombstone everywhere (plan §3.4, Q6).
+  // Scrub every content field, drop the thread and reactions, soft-delete media,
+  // and mark each share removed with the same reason.
+  await db.transaction(async (tx) => {
+    const postComments = await tx.select({ id: comments.id }).from(comments).where(eq(comments.postId, postId));
+    const commentIds = postComments.map(c => c.id);
+    if (commentIds.length > 0) {
+      await tx.delete(vibes).where(and(inArray(vibes.targetId, commentIds), eq(vibes.targetType, 'comment')));
+    }
+    await tx.delete(comments).where(eq(comments.postId, postId));
+    await tx.delete(vibes).where(and(eq(vibes.targetId, postId), eq(vibes.targetType, 'post')));
+    await tx.delete(postMoodTags).where(eq(postMoodTags.postId, postId));
+    await tx.delete(postKeyGrants).where(eq(postKeyGrants.postId, postId));
+    await tx.delete(postSlugRedirects).where(eq(postSlugRedirects.postId, postId));
+    const { deleteDekGrantsForPost } = await import('@/lib/services/post-dek-service');
+    await deleteDekGrantsForPost(postId, tx);
+
+    const mediaIds = [...(post.imageUrls ?? []), ...(post.imageUrl ? [post.imageUrl] : [])]
+      .filter((r): r is string => !!r && !r.includes('/'));
+    if (mediaIds.length > 0) {
+      await tx.update(mediaFiles).set({ deletedAt: new Date() }).where(inArray(mediaFiles.id, mediaIds));
+    }
+
+    await tx.update(posts).set({
+      isRemoved: true,
+      removalReason: SHARE_TOMBSTONE.AUTHOR_DELETED,
+      canBeReposted: false,
+      deletedAt: new Date(),
+      content: '',
+      title: null,
+      slug: null,
+      imageUrl: null,
+      imageUrls: null,
+      imageAlt: null,
+      dataAiHintImage: null,
+      ciphertext: null,
+      encryptionIv: null,
+      titleCiphertext: null,
+      titleIv: null,
+      isEncrypted: false,
+      encryptionMode: null,
+      linkUrl: null,
+      linkTitle: null,
+      linkDescription: null,
+      linkImage: null,
+      linkSiteName: null,
+      vibeCount: 0,
+      commentCount: 0,
+    }).where(eq(posts.id, postId));
+
+    await tombstoneSharesOf(postId, SHARE_TOMBSTONE.AUTHOR_DELETED, tx);
+  });
 }
 
 /**
@@ -1522,6 +1749,12 @@ export async function adminDeletePost(postId: string): Promise<void> {
   const [post] = await db.select({ id: posts.id, imageUrls: posts.imageUrls, imageUrl: posts.imageUrl })
     .from(posts).where(eq(posts.id, postId)).limit(1);
   if (!post) throw new Error('Post not found.');
+
+  // 0. Shares of this post elsewhere become tombstones. MUST precede the hard
+  //    delete: the FK is ON DELETE SET NULL and posts_share_shape requires a
+  //    source-less share to be removed.
+  const { tombstoneSharesOf, SHARE_TOMBSTONE } = await import('@/lib/services/post-share-service');
+  await tombstoneSharesOf(postId, SHARE_TOMBSTONE.SOURCE_REMOVED);
 
   // 1. Soft-delete associated media files (enters 30-day GC pipeline)
   const allImageRefs = [
@@ -1593,21 +1826,61 @@ export async function togglePinTribePost(postId: string): Promise<{ pinned: bool
   return { pinned: newPinned };
 }
 
+export interface SharePostTarget {
+  tribeId: string;
+  /** 'main_profile' (default) or one of the sharer's alias names. */
+  persona?: string;
+  /** Required for private targets that do not yet hold a DEK grant for this post. */
+  dekGrant?: PostDekGrantInput;
+}
+
+/**
+ * Server action: share an existing post into one or more tribes the user
+ * belongs to. Creates SHARE rows (never copies). Idempotent per (post, tribe).
+ */
 export async function sharePost(payload: {
   postId: string;
-  tribeShares: Record<string, string>; // { tribeName: persona }
-}): Promise<void> {
-  const userId = await requireAuth();
-  const { getMyTribes } = await import('./tribe-actions');
-  const myTribes = await getMyTribes();
+  targets: SharePostTarget[];
+  caption?: string;
+}): Promise<{ shares: TribePost[] }> {
+  const userId = await requireVerifiedEmail();
+  await postLimiter.check(userId);
+  if (!payload.targets || payload.targets.length === 0) throw new Error('Select at least one tribe.');
+  if (payload.targets.length > 10) throw new Error('You can share to at most 10 tribes at once.');
 
-  // Resolve tribe names to IDs and share to each
-  for (const [tribeName, persona] of Object.entries(payload.tribeShares)) {
-    const tribe = myTribes.find(t => t.name === tribeName);
-    if (!tribe) continue; // Skip tribes we're not a member of
-    const { sharePostToTribe } = await import('@/lib/services/post-service');
-    await sharePostToTribe(payload.postId, tribe.id, userId, persona);
+  const { createShare } = await import('@/lib/services/post-share-service');
+  const notified = new Set<string>();
+  const shares: TribePost[] = [];
+  for (const target of payload.targets) {
+    const result = await createShare({
+      sourcePostId: payload.postId,
+      targetTribeId: target.tribeId,
+      sharerId: userId,
+      persona: target.persona,
+      caption: payload.caption,
+      dekGrant: target.dekGrant,
+      notify: true,
+      excludeNotifyUserIds: notified,
+    });
+    result.notifiedUserIds.forEach(id => notified.add(id));
+    shares.push(result.share);
+    if (result.created) trackContribution(userId, 'post', result.share.id, 'Shared a post');
   }
+  return { shares };
+}
+
+/** Server action: retract a share (sharer, source author, or target-tribe speaker). */
+export async function deleteShare(shareId: string): Promise<void> {
+  const userId = await requireAuth();
+  const { deleteShare: fn } = await import('@/lib/services/post-share-service');
+  await fn(shareId, userId);
+}
+
+/** Server action: what the share dialog needs (eligible tribes + existing shares). */
+export async function getShareOptions(postId: string) {
+  const userId = await requireAuth();
+  const { getShareOptions: fn } = await import('@/lib/services/post-share-service');
+  return fn(postId, userId);
 }
 
 export async function banMemberFromTribe(payload: { tribeId: string; memberId: string; reason: string; duration: string }): Promise<void> {

@@ -141,6 +141,14 @@ export async function notifyMention(
  * Sends push notifications + optional email to members with tribeActivity enabled.
  * For encrypted (private) tribes, uses a generic body to avoid leaking ciphertext.
  */
+export interface NotifyTribePostOptions {
+  /** Users already notified about the same post (cross-post dedupe). */
+  excludeUserIds?: Iterable<string>;
+  /** The post row is a share of a post from another tribe. */
+  isShare?: boolean;
+  sourceTribeName?: string;
+}
+
 export async function notifyTribePost(
   tribeId: string,
   authorId: string,
@@ -148,7 +156,9 @@ export async function notifyTribePost(
   tribeName: string,
   postId: string,
   isEncrypted: boolean = false,
-): Promise<void> {
+  options: NotifyTribePostOptions = {},
+): Promise<string[]> {
+  const excluded = new Set(options.excludeUserIds ?? []);
   try {
     const { db } = await import('@/db');
     const { tribeMembers, users, notificationPreferences, posts, tribes } = await import('@/db/schema');
@@ -169,9 +179,9 @@ export async function notifyTribePost(
 
     const recipientIds = members
       .map(m => m.userId)
-      .filter(id => id !== authorId);
+      .filter(id => id !== authorId && !excluded.has(id));
 
-    if (recipientIds.length === 0) return;
+    if (recipientIds.length === 0) return [];
 
     // Filter by tribeActivityEnabled preference
     const pushEligible: string[] = [];
@@ -219,9 +229,13 @@ export async function notifyTribePost(
     }
 
     // Push notifications — never include encrypted content
-    const pushBody = isEncrypted
-      ? `New post in ${tribeName}`
-      : `${authorName} posted in ${tribeName}`;
+    const pushBody = options.isShare
+      ? (isEncrypted
+        ? `A post was shared in ${tribeName}`
+        : `${authorName} shared a post${options.sourceTribeName ? ` from ${options.sourceTribeName}` : ''} in ${tribeName}`)
+      : (isEncrypted
+        ? `New post in ${tribeName}`
+        : `${authorName} posted in ${tribeName}`);
 
     if (pushEligible.length > 0) {
       sendPushToMultiple(pushEligible, {
@@ -255,8 +269,10 @@ export async function notifyTribePost(
     for (const memberId of allTribeUsers) {
       pushToUserSocket(memberId, { type: 'feed-update' }).catch(() => {});
     }
+    return recipientIds;
   } catch (err) {
     console.warn('[realtime-dispatch] notifyTribePost failed:', err);
+    return [];
   }
 }
 
