@@ -8,7 +8,7 @@
     "dev:relay": "node --env-file-if-exists=.env.local ws-relay/server.js",
     "build": "next build",
     "start": "next start",
-    "lint": "echo 'ESLint not configured — add eslint + eslint-config-next to enable'",
+    "lint": "echo 'ESLint not configured \u2014 add eslint + eslint-config-next to enable'",
     "typecheck": "tsc --noEmit",
     "audit": "npm audit --audit-level=high",
     "test": "vitest run",
@@ -175,6 +175,10 @@
     "xcode": {
       "uuid": "^11.1.1"
     },
-    "follow-redirects": ">=1.16.2"
+    "follow-redirects": ">=1.16.2",
+    "css-what": ">=8.1.0",
+    "katex": ">=0.19.1",
+    "minimatch": ">=10.2.7",
+    "glob": ">=13.0.8"
   }
 }
