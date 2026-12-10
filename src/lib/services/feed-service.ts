@@ -12,6 +12,8 @@ import { rowToTribePost } from '@/lib/mappers/post-mapper';
 import { moodsData } from '@/lib/moods-data';
 import { resolveNsfwGate } from '@/lib/age-verification/nsfw-gate';
 import { computePasskeyStatus } from '@/lib/crypto/passkey-lifecycle';
+import { hydratePostRows, canonicalPostId, type PostHydration } from './post-hydration';
+import { dedupeByCanonical } from './feed-dedupe';
 
 /**
  * Helper: Batch-fetch live avatars and names for a set of user IDs.
@@ -193,17 +195,15 @@ export async function getUnifiedFeed(params: UnifiedFeedParams): Promise<Communi
     items.push(...wallUpdates);
   }
 
-  // Deduplicate (a post can appear as ring-post AND mood-stream)
-  const seen = new Set<string>();
-  const deduped = items.filter(item => {
-    if (seen.has(item.id)) return false;
-    seen.add(item.id);
-    return true;
-  });
+  // Deduplicate by CANONICAL post: a post can appear as ring-post AND mood-stream,
+  // and a cross-posted post appears once per tribe the viewer belongs to. Keep the
+  // source when the viewer can see it, else the earliest share (plan §3.3).
+  const deduped = dedupeByCanonical(items);
 
   // ── Enrichment (Task 2.1 + Emote View Fix) ────────────────────────────────
+  // Vibes are keyed on the canonical id (a share's reactions live on its source).
   const postItems = deduped.filter(i => i.type === 'ring-post' || i.type === 'mood-stream');
-  const postIds = postItems.map(i => i.id);
+  const postIds = [...new Set(postItems.map(i => i.sourcePostId ?? i.id))];
   const authorIds = deduped.map(i => i.authorId || i.bondTargetId).filter(Boolean) as string[];
 
   const tribeAuthorPairs = deduped
@@ -263,15 +263,16 @@ export async function getUnifiedFeed(params: UnifiedFeedParams): Promise<Communi
       // Set authorSlug for direct profile linking
       item.authorSlug = info?.slug ?? undefined;
     }
-    // 2. Vibes Enrichment
-    if (vibesData.vibesByPost.has(item.id)) {
-      item.recentVibes = vibesData.vibesByPost.get(item.id);
-      item.hasVibed = vibesData.hasVibedByPost.get(item.id);
-      item.selectedVibe = vibesData.selectedVibeByPost.get(item.id) ?? null;
-      
+    // 2. Vibes Enrichment (canonical id)
+    const vibeKey = item.sourcePostId ?? item.id;
+    if (vibesData.vibesByPost.has(vibeKey)) {
+      item.recentVibes = vibesData.vibesByPost.get(vibeKey);
+      item.hasVibed = vibesData.hasVibedByPost.get(vibeKey);
+      item.selectedVibe = vibesData.selectedVibeByPost.get(vibeKey) ?? null;
+
       // vibeDetails: only populate for the post author
-      if (userId === item.authorId && vibesData.vibeDetailsByPost.has(item.id)) {
-        item.vibeDetails = vibesData.vibeDetailsByPost.get(item.id);
+      if (userId === item.authorId && vibesData.vibeDetailsByPost.has(vibeKey)) {
+        item.vibeDetails = vibesData.vibeDetailsByPost.get(vibeKey);
       }
     }
     // 3. Author Role Enrichment
@@ -455,13 +456,17 @@ async function fetchRingPosts(
         .orderBy(desc(posts.createdAt))
         .limit(30);
 
+      // Shares need their source joined in; sources get DEK grants + "also in" chips.
+      const hydration = await hydratePostRows(tribeRows, userId);
+
       for (const row of tribeRows) {
         if (blockedIds.includes(row.authorId)) continue;
         if (moodSlugs.length > 0 && (!row.moodTag || !moodSlugs.includes(row.moodTag))) continue;
         const tribeName = row.tribeId ? tribeNameMap.get(row.tribeId) : undefined;
         const tribeSlug = row.tribeId ? tribeSlugMap.get(row.tribeId) : undefined;
         const role = row.tribeId ? userTribeRoles[row.tribeId] : undefined;
-        items.push(postRowToFeedItem(row, 'tribes', false, tribeName, role, tribeSlug));
+        const item = shareAwareFeedItem(row, hydration, 'tribes', tribeName, role, tribeSlug);
+        if (item) items.push(item);
       }
     }
   }
@@ -606,6 +611,67 @@ async function fetchInnerCircleWallPosts(
     .limit(10);
 
   return wallRows.map(row => postRowToFeedItem(row, 'inner_circle', true));
+}
+
+/**
+ * Builds the feed item for a row that may be a share. A share takes its
+ * content/author/encryption from the SOURCE row and keeps its own id, tribe,
+ * slug and timestamp. Tombstoned shares are dropped from the unified feed
+ * (the tribe feed renders them; the intercom is a digest).
+ */
+function shareAwareFeedItem(
+  row: typeof posts.$inferSelect,
+  hydration: PostHydration,
+  ring: Ring,
+  tribeName?: string,
+  currentUserTribeRole?: string,
+  tribeSlug?: string | null,
+): CommunicationItem | null {
+  if (row.kind !== 'share') {
+    const item = postRowToFeedItem(row, ring, false, tribeName, currentUserTribeRole, tribeSlug);
+    item.kind = 'post';
+    item.encryptionMode = (row.encryptionMode as CommunicationItem['encryptionMode']) ?? undefined;
+    const via = hydration.decryptVia.get(row.id);
+    if (via && via.length > 0) item.decryptVia = via;
+    const sharedTo = hydration.sharedTo.get(row.id);
+    if (sharedTo && sharedTo.length > 0) item.sharedToTribes = sharedTo;
+    return item;
+  }
+
+  const hyd = hydration.shares.get(row.id);
+  if (!hyd || hyd.tombstoneReason || !hyd.sourceRow) return null;
+  const source = hyd.sourceRow;
+
+  const item = postRowToFeedItem(source, ring, false, tribeName, currentUserTribeRole, tribeSlug);
+  item.id = row.id;
+  item.kind = 'share';
+  item.sourcePostId = source.id;
+  item.tribeId = row.tribeId ?? undefined;
+  item.tribeName = tribeName;
+  item.tribeSlug = tribeSlug || undefined;
+  item.slug = row.slug || undefined;
+  item.timestamp = row.createdAt ?? new Date();
+  item.moodSlug = row.moodTag ?? item.moodSlug;
+  item.pinnedToWall = false;
+  item.shareCaption = row.shareCaption ?? undefined;
+  item.sharedById = row.authorId;
+  item.sharedByName = row.authorName;
+  item.sharedAt = row.createdAt ?? undefined;
+  item.sourceTribe = hyd.sourceTribe;
+  item.sourceSlug = source.slug ?? undefined;
+  item.encryptionMode = (source.encryptionMode as CommunicationItem['encryptionMode']) ?? undefined;
+  // Live source-author identity (alias-aware), resolved by hydration
+  if (hyd.sourceAuthorLive && !hyd.sourceAuthorIsAlias) {
+    if (hyd.sourceAuthorLive.avatar) item.avatarSrc = hyd.sourceAuthorLive.avatar;
+    item.sender = hyd.sourceAuthorLive.name;
+  }
+  item.authorIsAlias = hyd.sourceAuthorIsAlias;
+  item.authorSlug = hyd.sourceAuthorLive?.slug ?? undefined;
+  const via = hydration.decryptVia.get(source.id);
+  if (via && via.length > 0) item.decryptVia = via;
+  const sharedTo = hydration.sharedTo.get(source.id);
+  if (sharedTo && sharedTo.length > 0) item.sharedToTribes = sharedTo;
+  return item;
 }
 
 /**

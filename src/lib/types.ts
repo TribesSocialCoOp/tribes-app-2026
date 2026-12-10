@@ -201,6 +201,67 @@ export interface TribePost {
 
   editedAt?: Date;
   authorIsAlias?: boolean;  // True when post was authored under an alias identity
+
+  // ── Primary post + shares ──────────────────────────────────
+  kind?: PostKind;                 // 'post' (source) | 'share' (reference to a source in another tribe)
+  sourcePostId?: string;           // shares only: the canonical post id (comments/vibes live there)
+  shareCaption?: string;
+  encryptionMode?: PostEncryptionMode;
+  deletedAt?: Date;
+  // Hydrated for shares (see post-hydration.ts). For a share, author* fields describe the
+  // SOURCE author; sharedBy* describe who shared it into this tribe.
+  sharedById?: string;
+  sharedByName?: string;
+  sharedByAvatar?: string;
+  sharedAt?: Date;
+  sourceTribe?: SourceTribeInfo;
+  sourceSlug?: string;             // source post slug (plaintext sources), for the attribution link
+  /** Tribes (that the viewer belongs to) this source has been shared into. Set on the SOURCE. */
+  sharedToTribes?: SharedToTribe[];
+  /** DEK grants for tribes the viewer belongs to (encryptionMode='post_dek'). */
+  decryptVia?: PostDekGrantInfo[];
+  /** Derived tombstone reason for shares whose source is gone/removed/unavailable. */
+  tombstoneReason?: string;
+}
+
+export type PostKind = 'post' | 'share';
+export type PostEncryptionMode = 'tribe_key' | 'post_dek';
+
+export interface SourceTribeInfo {
+  id: string;
+  name?: string;        // omitted when the viewer may not learn it (unlisted private tribe)
+  slug?: string;
+  isPublic: boolean;
+  isListed: boolean;
+  isNsfw: boolean;
+  viewerIsMember: boolean;
+}
+
+export interface SharedToTribe {
+  shareId: string;
+  tribeId: string;
+  tribeName: string;
+  tribeSlug?: string;
+  shareSlug?: string;
+  sharedById: string;
+  sharedByName: string;
+  sharedAt: Date;
+}
+
+export interface PostDekGrantInfo {
+  tribeId: string;
+  tribeKeyId: string;
+  tribeKeyVersion: number;
+  wrappedKey: string;   // Base64: AES-GCM(tribeKey, rawDEK)
+  wrapIv: string;       // Base64
+}
+
+/** Client -> server payload for one wrapped DEK (compose + manual share). */
+export interface PostDekGrantInput {
+  tribeId: string;
+  tribeKeyVersion: number;
+  wrappedKey: string;
+  wrapIv: string;
 }
 
 export interface ReportedPost {
@@ -401,6 +462,22 @@ export interface CommunicationItem {
 
   editedAt?: Date;
   authorIsAlias?: boolean;  // True when post was authored under an alias identity
+
+  // ── Primary post + shares ──
+  kind?: PostKind;
+  sourcePostId?: string;
+  shareCaption?: string;
+  encryptionMode?: PostEncryptionMode;
+  sharedById?: string;
+  sharedByName?: string;
+  sharedAt?: Date;
+  sourceTribe?: SourceTribeInfo;
+  sourceSlug?: string;
+  sharedToTribes?: SharedToTribe[];
+  decryptVia?: PostDekGrantInfo[];
+  isRemoved?: boolean;
+  removalReason?: string;
+  tombstoneReason?: string;
 }
 
 // ============================================================

@@ -502,6 +502,10 @@ export async function deleteTribe(userId: string, tribeId: string): Promise<void
       await tx.delete(comments).where(eq(comments.postId, post.id));
       await tx.delete(postMoodTags).where(eq(postMoodTags.postId, post.id));
     }
+    // Shares of this tribe's posts that live in OTHER tribes become tombstones
+    // (must happen before the hard delete: FK is SET NULL + CHECK requires is_removed).
+    const { tombstoneSharesOfMany, SHARE_TOMBSTONE } = await import('./post-share-service');
+    await tombstoneSharesOfMany(tribePosts.map(p => p.id), SHARE_TOMBSTONE.TRIBE_DELETED, tx);
     await tx.delete(posts).where(eq(posts.tribeId, tribeId));
 
     // 3. Delete members and pending members

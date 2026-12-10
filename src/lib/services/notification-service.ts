@@ -542,22 +542,11 @@ export async function getActivityFeed(userId: string): Promise<ActivityItem[]> {
       sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
       const tribeIds = userMemberships.map(m => m.tribeId);
-      const recentPosts = await db.select({
-        id: posts.id,
-        authorId: posts.authorId,
-        authorName: posts.authorName,
-        authorAvatar: posts.authorAvatar,
-        authorAvatarFallback: posts.authorAvatarFallback,
-        tribeId: posts.tribeId,
-        createdAt: posts.createdAt,
-        title: posts.title,
-        slug: posts.slug,
-        content: posts.content,
-        isEncrypted: posts.isEncrypted,
-      }).from(posts)
+      const recentPosts = await db.select().from(posts)
         .where(and(
           inArray(posts.tribeId, tribeIds),
           gte(posts.createdAt, sevenDaysAgo),
+          eq(posts.isRemoved, false),
         ))
         .orderBy(desc(posts.createdAt))
         .limit(15);
@@ -565,16 +554,43 @@ export async function getActivityFeed(userId: string): Promise<ActivityItem[]> {
       // Look up tribe names and slugs for display/routing (one batched query)
       const tribeMetaMap = await buildTribeMetaMap(tribeIds);
 
+      // Shares: show the SOURCE content, attribute the sharer, and never list the
+      // same post twice (prefer the source when it is in the user's tribes).
+      const { hydratePostRows } = await import('./post-hydration');
+      const hydration = await hydratePostRows(recentPosts, userId, { includeSharedTo: false });
+      const sourceIdsInList = new Set(recentPosts.filter(p => p.kind !== 'share').map(p => p.id));
+      const seenCanonical = new Set<string>();
+
       for (const post of recentPosts) {
-        if (post.authorId === userId) continue; // Skip own posts
+        const isShare = post.kind === 'share';
+        const hyd = isShare ? hydration.shares.get(post.id) : undefined;
+        if (isShare && (!hyd || hyd.tombstoneReason || !hyd.sourceRow)) continue;
+        const content = isShare ? hyd!.sourceRow! : post;
+        const canonicalId = content.id;
+        const sharedYourPost = isShare && content.authorId === userId;
+
+        if (!isShare && post.authorId === userId) continue; // Skip own posts
+        if (isShare && post.authorId === userId) continue;  // Skip own shares
+        // A share of a post the user already sees as a source is noise, unless it is THEIR post.
+        if (isShare && sourceIdsInList.has(canonicalId) && !sharedYourPost) continue;
+        if (seenCanonical.has(canonicalId) && !sharedYourPost) continue;
+        seenCanonical.add(canonicalId);
+
         const tribeName = tribeMetaMap.get(post.tribeId!)?.name;
+        const sourceTribeName = hyd?.sourceTribe?.name;
+        const description = isShare
+          ? (sharedYourPost
+            ? `${post.authorName ?? 'Someone'} shared your post in ${tribeName ?? 'a tribe'}`
+            : `${post.authorName ?? 'Someone'} shared a post${sourceTribeName ? ` from ${sourceTribeName}` : ''} in ${tribeName ?? 'your tribe'}`)
+          : `${content.authorName ?? 'Someone'} posted in ${tribeName ?? 'your tribe'}`;
+
         items.push({
           id: `activity-tribepost-${post.id}`,
           // Encrypted posts keep plaintext `title` NULL (the title is in the
           // title_ciphertext column, undecryptable server-side) → falls back to 'New post'.
           type: 'new_tribe_post',
-          title: post.title ?? 'New post',
-          description: `${post.authorName ?? 'Someone'} posted in ${tribeName ?? 'your tribe'}`,
+          title: content.title ?? (isShare ? 'Shared post' : 'New post'),
+          description,
           timestamp: post.createdAt ?? new Date(),
           actionUrl: buildPostPath(post.id, post.slug, tribeMetaMap.get(post.tribeId!)?.slug),
           read: false,
@@ -582,7 +598,7 @@ export async function getActivityFeed(userId: string): Promise<ActivityItem[]> {
           actorAvatar: post.authorAvatar,
           actorAvatarFallback: post.authorAvatarFallback ?? initials(post.authorName),
           contextName: tribeName,
-          snippet: makeSnippet(post.content, post.isEncrypted),
+          snippet: makeSnippet(content.content, content.isEncrypted),
         });
       }
     }

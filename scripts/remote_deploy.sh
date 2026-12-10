@@ -172,6 +172,26 @@ else
   fi
 fi
 
+# ── Step 5b: Backfill legacy cross-post copies → share rows (one-time, sentinel-gated) ───
+# Requires migrations 0018/0019 (applied above). Hard-deletes legacy garbage copies.
+# Gate: scripts/war-game-post-shares.sh must have passed locally for this commit
+# (docs/plans/primary-share-model.md §4.5).
+POST_SHARES_SENTINEL=".backfill-post-shares-done"
+if [ -f "$POST_SHARES_SENTINEL" ]; then
+  ok "Post shares backfill already completed — skipping"
+else
+  log "Running post shares backfill..."
+  if docker run --rm \
+    --network="$PG_NETWORK" \
+    -e DATABASE_URL="postgresql://tribes:${POSTGRES_PASSWORD}@${PG_IP}:5432/tribes" \
+    tribes-builder npx tsx src/db/backfill-post-shares.ts 2>&1; then
+    date -u '+completed %Y-%m-%dT%H:%M:%SZ' > "$POST_SHARES_SENTINEL"
+    ok "Post shares backfill complete"
+  else
+    warn "Post shares backfill failed — will retry next deploy"
+  fi
+fi
+
 if [ "$MIGRATE_ONLY" = "true" ]; then
   ok "Migration-only mode. Skipping container swap."
   exit 0

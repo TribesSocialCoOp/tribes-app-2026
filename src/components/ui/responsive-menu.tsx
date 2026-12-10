@@ -126,7 +126,7 @@ const ResponsiveMenuItem = ({ children, className, onClick, disabled, ...props }
   }
 
   return (
-    <DropdownMenuItem className={className} onClick={onClick} disabled={disabled}>
+    <DropdownMenuItem className={className} onClick={onClick} disabled={disabled} {...(props as Record<string, unknown>)}>
       {children}
     </DropdownMenuItem>
   )

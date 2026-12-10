@@ -3,7 +3,7 @@
  * Single source of truth — imported by post-service and moderation-service.
  */
 import type { posts } from '@/db/schema';
-import type { TribePost, DiscussionComment, Ring } from '@/lib/types';
+import type { TribePost, DiscussionComment, Ring, PostKind, PostEncryptionMode } from '@/lib/types';
 
 /**
  * Maps a Drizzle `posts` row to the application-level `TribePost` type.
@@ -67,5 +67,25 @@ export function rowToTribePost(
     editedAt: row.editedAt ?? undefined,
     authorIsAlias: authorIsAlias ?? false,
     slugEditedBy: row.slugEditedBy ?? undefined,
+    // Primary post + shares. A raw share row is NOT renderable on its own: content,
+    // media and counts come from the source via hydrateShares(). The mapper only
+    // records the link and who shared it; author* still reflect the row's own author
+    // (the sharer) until hydration swaps in the source author.
+    kind: (row.kind as PostKind) ?? 'post',
+    sourcePostId: row.sourcePostId ?? undefined,
+    shareCaption: row.shareCaption ?? undefined,
+    encryptionMode: (row.encryptionMode as PostEncryptionMode | null) ?? undefined,
+    deletedAt: row.deletedAt ?? undefined,
+    ...(row.kind === 'share' ? {
+      sharedById: row.authorId,
+      sharedByName: displayName,
+      sharedByAvatar: liveAvatar || (row.authorAvatar ?? undefined),
+      sharedAt: row.createdAt ?? undefined,
+    } : {}),
   };
+}
+
+/** True when a row is a share (a reference to a source post in another tribe). */
+export function isShareRow(row: { kind?: string | null }): boolean {
+  return row.kind === 'share';
 }

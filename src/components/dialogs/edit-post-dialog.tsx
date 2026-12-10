@@ -97,15 +97,17 @@ export function EditPostDialog({ open, onOpenChange, post, onSuccess }: EditPost
       // ── Tribe group key path ──────────────────────────────────────
       // Private tribe posts are encrypted with the tribe's AES-256-GCM
       // group key — not per-bond key grants.
-      if (encryptedPost.ring === 'tribes' && encryptedPost.tribeId) {
-        const { getTribeKey } = await import('@/lib/crypto/key-store');
-        const storedKey = user?.id ? await getTribeKey(user.id, encryptedPost.tribeId) : null;
-        if (!storedKey) {
+      if (encryptedPost.ring === 'tribes' && (encryptedPost.tribeId || encryptedPost.encryptionMode === 'post_dek')) {
+        // post_dek posts: the per-post DEK (unwrapped via any granted tribe);
+        // legacy posts: the tribe group key itself.
+        const { resolvePostContentKey, postKeyContext } = await import('@/lib/crypto/post-content-key');
+        const contentKey = await resolvePostContentKey(postKeyContext(encryptedPost), user?.id);
+        if (!contentKey) {
           throw new Error('Tribe encryption key not found. You may need to sync your keys in Settings.');
         }
-        decryptionKey = storedKey.key;
+        decryptionKey = contentKey;
 
-        const { decryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
+        const { decryptWithPostKey: decryptWithTribeKey } = await import('@/lib/crypto/post-encryption');
         setPostKey(decryptionKey);
         const plaintext = await decryptWithTribeKey(ciphertext, encryptedPost.encryptionIv!, decryptionKey);
         setContent(plaintext);

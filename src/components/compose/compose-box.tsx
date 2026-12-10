@@ -241,6 +241,7 @@ export function ComposeBox({
       try {
         let encryption: CreateRingPostPayload['encryption'] | undefined;
         let imageEncryptionKey: CryptoKey | undefined; // Key for encrypting images
+        let postDek: CryptoKey | undefined; // post_dek mode: cached for the optimistic render
 
         // E2E encryption — journal uses personal key, rings use sender key model
         if (ring === 'journal') {
@@ -265,38 +266,56 @@ export function ComposeBox({
           // the recipients list. This prevents the bug where a solo founder
           // (the only member) would skip encryption because
           // getEncryptionRecipients excludes the author, returning [].
-          if (activeTribe && !activeTribe.isPublic) {
-            // Private tribe — encryption is ALWAYS required regardless of member count
-            const { getTribeKey } = await import('@/lib/crypto/key-store');
-            const primaryTribeId = selectedTribeIds[0];
-            const cachedTribeKey = (primaryTribeId && user?.id) ? await getTribeKey(user.id, primaryTribeId) : null;
+          // Client-side mirror of the server mixing rules (plan §2.3): all
+          // selected tribes share the first tribe's privacy and 18+ flags.
+          const selectedTribes = selectedTribeIds.map(id => loadedTribes.find(t => t.id === id)).filter(Boolean);
+          if (activeTribe && selectedTribes.some(t => (t.isPublic ?? true) !== (activeTribe.isPublic ?? true))) {
+            throw new Error('Private and public tribes cannot be selected together. Post to them separately.');
+          }
+          if (activeTribe && selectedTribes.some(t => !!t.isNsfw !== !!activeTribe.isNsfw)) {
+            throw new Error('18+ tribes and everyday tribes cannot be selected together.');
+          }
 
-            if (!cachedTribeKey) {
+          if (activeTribe && !activeTribe.isPublic) {
+            // Private tribe(s) — encryption is ALWAYS required regardless of member count.
+            // post_dek mode: a random per-post key encrypts the content once; that key
+            // is wrapped under EVERY selected tribe's group key so the post can be
+            // shared between private tribes (now or later) without re-encrypting.
+            if (!user?.id) throw new Error('Not signed in.');
+            const { generatePostDek, wrapDekForTribes } = await import('@/lib/crypto/post-content-key');
+            const dek = await generatePostDek();
+            postDek = dek;
+            let dekGrants: Awaited<ReturnType<typeof wrapDekForTribes>>;
+            try {
+              dekGrants = await wrapDekForTribes(dek, selectedTribeIds, user.id);
+            } catch (keyErr) {
+              const missingId = (keyErr as Error & { tribeId?: string }).tribeId;
+              const missingName = loadedTribes.find(t => t.id === missingId)?.name;
               // No tribe key available — block the post entirely
               toast({
                 variant: 'destructive',
                 title: 'Encryption Keys Syncing',
-                description: 'Your device is still receiving the encryption keys for this tribe. Please wait a moment and try again.',
+                description: missingName
+                  ? `Your device is still receiving the encryption keys for ${missingName}. Please wait a moment and try again.`
+                  : 'Your device is still receiving the encryption keys for this tribe. Please wait a moment and try again.',
               });
               // Trigger a key sync to speed up the process
               triggerSync();
               return;
             }
 
-            // Encrypt with tribe group key (O(1) — single encrypt for all members)
-            const { encryptWithTribeKey } = await import('@/lib/crypto/tribe-encryption');
-            const { toBase64 } = await import('@/lib/crypto/encoding');
-
-            const result = await encryptWithTribeKey(content.trim(), cachedTribeKey.key);
+            const { reEncryptPost } = await import('@/lib/crypto/post-encryption');
+            const result = await reEncryptPost(content.trim(), dek);
 
             encryption = {
-              ciphertextBase64: toBase64(result.ciphertext),
+              ciphertextBase64: result.ciphertextBase64,
               iv: result.iv,
-              keyGrants: [], // No per-recipient grants — all members share the tribe key
+              keyGrants: [], // No per-recipient grants — members unwrap the DEK with their tribe key
+              dekGrants,
             };
-            imageEncryptionKey = cachedTribeKey.key;
+            imageEncryptionKey = dek;
 
-            setEncryptionStatus({ encrypted: true, totalRecipients: 1, encryptedRecipients: 1 });
+            setEncryptionStatus({ encrypted: true, totalRecipients: selectedTribeIds.length, encryptedRecipients: selectedTribeIds.length });
           } else {
             // Public tribe — no encryption needed
             setEncryptionStatus({ encrypted: false, totalRecipients: 0, encryptedRecipients: 0 });
@@ -430,6 +449,10 @@ export function ComposeBox({
         if (result && 'serverError' in result) {
           throw result;
         }
+        if (postDek && result && 'id' in result) {
+          const { cachePostContentKey } = await import('@/lib/crypto/post-content-key');
+          cachePostContentKey(result.id, postDek);
+        }
 
         triggerHaptic(ImpactStyle.Medium);
 
@@ -448,11 +471,18 @@ export function ComposeBox({
         setLinkDismissed(false);
         lastUnfurledUrl.current = null;
 
+        const postedTribeNames = ring === 'tribes'
+          ? selectedTribeIds.map(id => loadedTribes.find(t => t.id === id)?.name).filter(Boolean) as string[]
+          : [];
         toast({
           title: encryption ? 'Posted (encrypted)' : 'Posted!',
           description: ring === 'journal'
             ? 'Added to your journal.'
-            : `Shared with your ${ring === 'inner_circle' ? 'Inner Circle' : ring === 'my_people' ? 'People' : 'Tribes'}.`,
+            : ring === 'tribes' && postedTribeNames.length > 1
+              ? `Posted to ${postedTribeNames[0]}, shared to ${postedTribeNames.slice(1).join(', ')}.`
+              : ring === 'tribes' && postedTribeNames.length === 1
+                ? `Posted to ${postedTribeNames[0]}.`
+                : `Shared with your ${ring === 'inner_circle' ? 'Inner Circle' : ring === 'my_people' ? 'People' : 'Tribes'}.`,
         });
 
         onPostCreated?.();

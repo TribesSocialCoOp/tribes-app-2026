@@ -10,6 +10,8 @@ import type { TribePost, MoodStreamPost, DiscussionComment, PaginatedResult, Vib
 import { rowToTribePost } from '@/lib/mappers/post-mapper';
 import { slugify } from '@/lib/utils/slugify';
 import { logger } from '@/lib/logger';
+import { hydratePostRows, applyHydrationToTribePost, canonicalPostId, effectiveAuthorId } from './post-hydration';
+import { resolveCanonicalPostId } from './post-share-service';
 
 /**
  * Helper: Batch-fetch live avatars and names for a set of user IDs.
@@ -228,7 +230,10 @@ export async function getPostsForTribe(
   const hasMore = rows.length > limit;
   if (hasMore) rows = rows.slice(0, limit);
 
-  const postIds = rows.map(r => r.id);
+  // Shares: join in the source content, attribution, DEK grants and "also in" chips.
+  // Comments and vibes are keyed on the CANONICAL (source) id.
+  const hydration = await hydratePostRows(rows, viewerUserId);
+  const postIds = [...new Set(rows.map(r => canonicalPostId(r)))];
   const allComments = postIds.length > 0
     ? await db.select().from(comments).where(inArray(comments.postId, postIds)).orderBy(comments.createdAt)
     : [];
@@ -281,7 +286,7 @@ export async function getPostsForTribe(
   // Batch-fetch comment vibe enrichment for all comments in the feed
   const commentIds = allComments.map(c => c.id);
   const commentIdToPostAuthorId = new Map<string, string>();
-  const postIdToAuthorId = new Map(rows.map(r => [r.id, r.authorId]));
+  const postIdToAuthorId = new Map(rows.map(r => [canonicalPostId(r), effectiveAuthorId(r, hydration)]));
   for (const c of allComments) {
     const authorId = postIdToAuthorId.get(c.postId);
     if (authorId) {
@@ -293,23 +298,26 @@ export async function getPostsForTribe(
   const commentEnrichmentMap = await getCommentVibeEnrichmentMap(commentIds, viewerUserId, commentIdToPostAuthorId, commentIdToCommentAuthorId);
 
   const items = rows.map((row) => {
-    const commentRows = commentsByPost.get(row.id) ?? [];
+    const canonicalId = canonicalPostId(row);
+    const contentAuthorId = effectiveAuthorId(row, hydration);
+
+    const commentRows = commentsByPost.get(canonicalId) ?? [];
     // Also filter out comments from blocked users
     const filteredComments = blockedIds.length > 0
       ? commentRows.filter(c => !blockedIds.includes(c.authorId))
       : commentRows;
     const commentsData = buildCommentTree(filteredComments, null, slugMap, commentEnrichmentMap);
-    
-    const postVibes = vibesByPost.get(row.id) ?? [];
+
+    const postVibes = vibesByPost.get(canonicalId) ?? [];
     const hasVibed = viewerUserId ? postVibes.some(v => v.userId === viewerUserId) : false;
     const selectedVibe = viewerUserId
       ? (postVibes.find(v => v.userId === viewerUserId)?.emoji ?? null)
       : null;
-    
+
     const recentVibes = computeRecentVibes(postVibes);
 
     // Post author gets vibeDetails (who reacted)
-    const isViewerPostAuthor = viewerUserId && viewerUserId === row.authorId;
+    const isViewerPostAuthor = viewerUserId && viewerUserId === contentAuthorId;
     const vibeDetails = isViewerPostAuthor
       ? postVibes.map(v => ({ emoji: v.emoji, userId: v.userId, userName: v.userName ?? 'Someone' }))
       : undefined;
@@ -318,13 +326,18 @@ export async function getPostsForTribe(
     // A post is an alias post only when the author explicitly joined the tribe
     // under an alias AND the stored authorName matches that alias.
     // Simple name changes (user updated their profile) are NOT alias posts.
+    // (For a share row this resolves the SHARER's identity in this tribe; the
+    // source author's identity is resolved by hydration.)
     const info = liveAvatarInfo.get(row.authorId);
     const memberAlias = aliasMap.get(row.authorId);
     const isAliasPost = !!(memberAlias && row.authorName === memberAlias);
     const liveAvatar = isAliasPost ? undefined : info?.avatar;
     const liveName = isAliasPost ? null : (info?.name ?? null);
-    const post = rowToTribePost(row, commentsData.length > 0 ? commentsData : undefined, liveAvatar, isAliasPost, liveName);
-    post.authorSlug = info?.slug ?? undefined;
+    const base = rowToTribePost(row, undefined, liveAvatar, isAliasPost, liveName);
+    if (row.kind !== 'share') base.authorSlug = info?.slug ?? undefined;
+    const post = applyHydrationToTribePost(base, row, hydration);
+    if (post.isRemoved) return post; // tombstones carry no thread or reactions
+    post.commentsData = commentsData.length > 0 ? commentsData : undefined;
     post.recentVibes = recentVibes;
     post.vibeDetails = vibeDetails;
     post.hasVibed = hasVibed;
@@ -526,10 +539,11 @@ export async function getMoodStreamPosts(
  * Image URL should already be uploaded client-side via /api/upload.
  */
 export async function createTribePost(
-  tribeId: string, 
-  payload: { title?: string; content: string; imageUrl?: string; imageUrls?: string[] }, 
+  tribeId: string,
+  payload: { title?: string; content: string; imageUrl?: string; imageUrls?: string[] },
   authorId: string,
-  overrides?: { name?: string; avatar?: string }
+  overrides?: { name?: string; avatar?: string },
+  options?: { /** Caller orchestrates notifications itself (cross-post dedupe). */ skipNotify?: boolean },
 ): Promise<TribePost> {
   const id = crypto.randomUUID();
 
@@ -601,48 +615,60 @@ export async function createTribePost(
   ).catch(() => {});
 
   // Notify tribe members about the new post (fire-and-forget)
-  import('./realtime-dispatch').then(async ({ notifyTribePost }) => {
-    const [tribe] = await db.select({ name: tribes.name, isPublic: tribes.isPublic })
-      .from(tribes).where(eq(tribes.id, tribeId)).limit(1);
-    const isEncrypted = tribe ? !tribe.isPublic : false;
-    notifyTribePost(tribeId, authorId, resolvedName, tribe?.name ?? 'a tribe', id, isEncrypted);
-  }).catch(() => {});
+  if (!options?.skipNotify) {
+    import('./realtime-dispatch').then(async ({ notifyTribePost }) => {
+      const [tribe] = await db.select({ name: tribes.name, isPublic: tribes.isPublic })
+        .from(tribes).where(eq(tribes.id, tribeId)).limit(1);
+      const isEncrypted = tribe ? !tribe.isPublic : false;
+      notifyTribePost(tribeId, authorId, resolvedName, tribe?.name ?? 'a tribe', id, isEncrypted);
+    }).catch(() => {});
+  }
 
   return created;
 }
 
 /**
- * Reposts content.
+ * Reposts a removed post (same tribe, edited content). The caller must be the
+ * original author; identity and tribe come from the stored row, never from
+ * the client-supplied object.
  */
-export async function repost(postToRepost: TribePost, editedContent: string): Promise<TribePost> {
+export async function repost(postToRepost: TribePost, editedContent: string, actorId: string): Promise<TribePost> {
+  const [original] = await db.select().from(posts).where(eq(posts.id, postToRepost.id)).limit(1);
+  if (!original) throw new Error('Post not found.');
+  if (original.authorId !== actorId) throw new Error('You can only repost your own posts.');
+  if (original.kind === 'share') throw new Error('Shares cannot be reposted.');
+  if (original.canBeReposted === false) throw new Error('Reposting of this content has been prevented by moderation.');
+
   const id = crypto.randomUUID();
 
   // Mark original as non-repostable
-  await db.update(posts).set({ canBeReposted: false }).where(eq(posts.id, postToRepost.id));
+  await db.update(posts).set({ canBeReposted: false }).where(eq(posts.id, original.id));
 
   const { generateUniquePostSlug } = await import('@/lib/slugify');
-  const baseSlugText = postToRepost.title ? `Repost: ${postToRepost.title}` : `Repost: ${editedContent.substring(0, 60)}`;
-  const postSlug = await generateUniquePostSlug(baseSlugText, postToRepost.tribeId || null);
+  const baseSlugText = original.title ? `Repost: ${original.title}` : `Repost: ${editedContent.substring(0, 60)}`;
+  const postSlug = await generateUniquePostSlug(baseSlugText, original.tribeId || null);
 
   await db.insert(posts).values({
     id,
-    tribeId: postToRepost.tribeId,
-    authorId: postToRepost.authorId,
-    authorName: postToRepost.authorName,
-    authorAvatar: postToRepost.authorAvatar ?? null,
-    authorAvatarFallback: postToRepost.authorAvatarFallback,
-    dataAiHintAvatar: postToRepost.dataAiHintAvatar ?? null,
+    tribeId: original.tribeId,
+    authorId: original.authorId,
+    authorName: original.authorName,
+    authorAvatar: original.authorAvatar ?? null,
+    authorAvatarFallback: original.authorAvatarFallback,
+    dataAiHintAvatar: original.dataAiHintAvatar ?? null,
     slug: postSlug || null,
-    title: postToRepost.title ? `Repost: ${postToRepost.title}` : 'Repost: Untitled',
+    title: original.title ? `Repost: ${original.title}` : 'Repost: Untitled',
     content: editedContent,
-    imageUrl: postToRepost.imageUrl ?? null,
-    imageAlt: postToRepost.imageAlt ?? null,
-    dataAiHintImage: postToRepost.dataAiHintImage ?? null,
+    imageUrl: original.imageUrl ?? null,
+    imageUrls: original.imageUrls ?? null,
+    imageAlt: original.imageAlt ?? null,
+    dataAiHintImage: original.dataAiHintImage ?? null,
     vibeCount: 0,
     commentCount: 0,
     isRemoved: false,
     canBeReposted: true,
-    originalPostId: postToRepost.id,
+    originalPostId: original.id,
+    ring: original.ring,
     createdAt: new Date(),
   });
 
@@ -651,70 +677,11 @@ export async function repost(postToRepost: TribePost, editedContent: string): Pr
 }
 
 /**
- * Promotes a post to mood streams.
- */
-export async function sharePostToTribe(
-  sourcePostId: string,
-  targetTribeId: string,
-  authorId: string,
-  persona: string, // 'main_profile' or an alias string
-): Promise<TribePost> {
-  // Verify the author is a member of the target tribe
-  const memberRows = await db.select().from(tribeMembers)
-    .where(and(eq(tribeMembers.tribeId, targetTribeId), eq(tribeMembers.userId, authorId)))
-    .limit(1);
-  if (memberRows.length === 0) {
-    throw new Error('You must be a member of this tribe to share a post there.');
-  }
-
-  // Get the source post
-  const sourceRows = await db.select().from(posts).where(eq(posts.id, sourcePostId)).limit(1);
-  const source = sourceRows[0];
-  if (!source) throw new Error('Source post not found.');
-
-  // Get author info for display name
-  const authorRows = await db.select().from(users).where(eq(users.id, authorId)).limit(1);
-  const author = authorRows[0];
-  const displayName = persona === 'main_profile'
-    ? (author?.name ?? 'Unknown User')
-    : persona; // Use the alias directly
-
-  const id = crypto.randomUUID();
-
-  const { generateUniquePostSlug } = await import('@/lib/slugify');
-  const baseSlugText = source.title ? `Shared: ${source.title}` : 'Shared Post';
-  const postSlug = await generateUniquePostSlug(baseSlugText, targetTribeId);
-
-  await db.insert(posts).values({
-    id,
-    tribeId: targetTribeId,
-    authorId,
-    authorName: displayName,
-    authorAvatar: author?.avatar ?? null,
-    authorAvatarFallback: displayName.substring(0, 2).toUpperCase(),
-    slug: postSlug || null,
-    title: source.title ? `Shared: ${source.title}` : 'Shared Post',
-    content: source.content,
-    imageUrl: source.imageUrl,
-    imageUrls: source.imageUrls,
-    imageAlt: source.imageAlt,
-    dataAiHintImage: source.dataAiHintImage,
-    vibeCount: 0,
-    commentCount: 0,
-    isRemoved: false,
-    canBeReposted: true,
-    originalPostId: sourcePostId,
-    createdAt: new Date(),
-  });
-
-  const finalRows = await db.select().from(posts).where(eq(posts.id, id)).limit(1);
-  return rowToTribePost(finalRows[0]!);
-}
-
-/**
- * Promotes a post to mood streams.
+ * Promotes a post to mood streams. Shares resolve to their source: mood tags
+ * only ever attach to the canonical post.
  */
 export async function promotePostToMoods(postId: string, moodSlugs: string[], promotedBy: string): Promise<void> {
+  postId = await resolveCanonicalPostId(postId);
   // Enforce moodVisibility: block members_only posts from public mood streams
   const postRows = await db.select().from(posts).where(eq(posts.id, postId)).limit(1);
   const post = postRows[0];
@@ -816,6 +783,11 @@ export async function toggleVibe(
   }
   if (!emoji || typeof emoji !== 'string' || emoji.length > 8) {
     throw new Error('Invalid emoji');
+  }
+
+  // Reactions are canonical: a vibe on a share lands on the source post.
+  if (targetType === 'post') {
+    targetId = await resolveCanonicalPostId(targetId);
   }
 
   const result = await db.transaction(async (tx) => {
@@ -956,6 +928,8 @@ export async function getCommentsForPost(
   viewerUserId?: string,
   postAuthorId?: string
 ): Promise<DiscussionComment[]> {
+  // Threads are canonical: a share shows its source's comments.
+  postId = await resolveCanonicalPostId(postId);
   const allComments = await db.select().from(comments)
     .where(eq(comments.postId, postId))
     .orderBy(comments.createdAt);
@@ -986,6 +960,8 @@ export async function createComment(
   content: string,
   parentCommentId?: string,
   encryption?: { ciphertext: Buffer; iv: string },
+  /** The tribe the commenter is viewing (a share's target tribe); used for identity. */
+  viaTribeId?: string | null,
 ): Promise<DiscussionComment> {
   // Fetch author info
   const [author] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
@@ -993,14 +969,25 @@ export async function createComment(
 
   const id = crypto.randomUUID();
 
-  // We need to know the tribeId to resolve identity
+  // Threads are canonical: a comment on a share is stored on the source.
+  const requestedPostId = postId;
+  postId = await resolveCanonicalPostId(postId);
+
+  // We need to know the tribeId to resolve identity. When commenting via a
+  // share, identity resolves in the tribe the commenter is actually in.
   const [parentPost] = await db.select({ tribeId: posts.tribeId }).from(posts)
     .where(eq(posts.id, postId)).limit(1);
+  if (viaTribeId === undefined && requestedPostId !== postId) {
+    const [shareRow] = await db.select({ tribeId: posts.tribeId }).from(posts)
+      .where(eq(posts.id, requestedPostId)).limit(1);
+    viaTribeId = shareRow?.tribeId ?? null;
+  }
+  const identityTribeId = viaTribeId ?? parentPost?.tribeId ?? null;
     
   const { name: resolvedName, avatar: resolvedAvatar } = await resolveDisplayIdentity(
-    userId, 
-    parentPost?.tribeId || null, 
-    author.name ?? 'Unknown', 
+    userId,
+    identityTribeId,
+    author.name ?? 'Unknown',
     author.avatar
   );
 
